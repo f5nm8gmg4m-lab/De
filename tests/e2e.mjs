@@ -1,300 +1,336 @@
-// End-to-end test in a real (headless) phone-sized Chromium.
-// Covers: wallet/expense CRUD, deduction & refund, red/over-budget state,
-// rate changes, persistence across reloads, theme, backup, offline (PWA).
-// Run with: npm run test:e2e   (screenshots are written to ./screenshots)
-import { chromium, devices } from 'playwright';
-import http from 'node:http';
+// End-to-end test: drives the real app in a phone-sized headless Chromium.
+// Covers the required scenarios A–E through the UI, plus validation, editing,
+// over-budget state, search/filters, persistence across reloads (IndexedDB),
+// PDF export, JSON backup → clear → restore, and offline start (service worker).
+// Run: npm run test:e2e   (screenshots → ./screenshots)
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { createServer } from '../tools/serve.mjs';
 
+const { chromium, devices } = createRequire(import.meta.url)('playwright');
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
-
-// Minimal static server (no extra dependencies).
-const server = http.createServer((req, res) => {
-  let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-  if (p.endsWith('/')) p += 'index.html';
-  const file = path.join(ROOT, p);
-  if (!file.startsWith(ROOT) || !fs.existsSync(file)) return res.writeHead(404).end('not found');
-  res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' });
-  fs.createReadStream(file).pipe(res);
-});
-await new Promise((r) => server.listen(0, r));
-const URL_ = `http://localhost:${server.address().port}/`;
-
 const shots = path.join(ROOT, 'screenshots');
 fs.mkdirSync(shots, { recursive: true });
 
-const browser = await chromium.launch(
-  process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {},
-);
-const context = await browser.newContext({ ...devices['Pixel 7'], colorScheme: 'light', acceptDownloads: true });
+const server = createServer(ROOT);
+await new Promise((r) => server.listen(0, r));
+const URL_ = `http://localhost:${server.address().port}/`;
+
+const browser = await chromium.launch(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {});
+const context = await browser.newContext({ ...devices['iPhone 14'], colorScheme: 'light', acceptDownloads: true });
 const page = await context.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
-page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+page.on('console', (m) => m.type() === 'error' && !/Failed to load resource/.test(m.text()) && errors.push(m.text()));
 
 let step = 0;
 const ok = (msg) => console.log(`  ✓ ${++step}. ${msg}`);
 const shot = (name) => page.screenshot({ path: path.join(shots, `${name}.png`) });
-const card = (name) => page.locator('.wallet-card', { has: page.locator('.wc-name', { hasText: name }) });
+const settle = () => page.waitForTimeout(380);
 const sheet = () => page.locator('.sheet-wrap.open').last();
-const settle = () => page.waitForTimeout(400); // sheet/bar animations
-const goTab = async (t) => { await page.click(`.tab[data-tab="${t}"]`); await settle(); };
+const text = async (sel) => (await page.locator(sel).first().innerText()).replace(/\s+/g, ' ').trim();
+const kpi = (k) => text(`[data-kpi="${k}"]`);
+const walletEl = (name) => page.locator(`.wallet[data-wallet-name="${name}"]`);
+const remaining = async (name) => (await walletEl(name).locator('[data-field=remaining]').innerText()).replace(/\s+/g, ' ').trim();
+const used = async (name) => (await walletEl(name).locator('[data-field=used]').innerText()).replace(/\s+/g, ' ').trim();
 
-async function addWallet(name, budget) {
-  await page.click('.fab-corner');
-  await sheet().locator('input[name="name"]').fill(name);
-  await sheet().locator('input[name="budget"]').fill(String(budget));
-  await sheet().locator('button[type="submit"]').click();
+async function goTab(t) { await page.click(`.tab[data-tab="${t}"]`); await settle(); }
+async function pickMonth(key) {
+  await page.click('.ms-label');
+  await settle();
+  const year = Number(key.slice(0, 4));
+  for (;;) {
+    const shown = Number(await sheet().locator('#py').innerText());
+    if (shown === year) break;
+    await sheet().locator(`[data-y="${shown < year ? 1 : -1}"]`).click();
+  }
+  await sheet().locator(`[data-month="${key}"]`).click();
   await settle();
 }
-async function addExpense(amount, wallet, note = '') {
-  await page.click('.fab-center');
+async function addWallet(category, name, budget) {
+  const quick = page.locator(`.cat-add[data-category="${category}"]`);
+  if (await quick.count()) await quick.click();
+  else await page.locator('.empty [data-action="new-wallet"]').click();
+  await settle();
   const s = sheet();
-  await s.locator('input[name="amount"]').fill(String(amount));
-  await s.locator('label.chip', { hasText: wallet }).click();
-  if (note) await s.locator('input[name="note"]').fill(note);
-  await s.locator('button[type="submit"]').click();
+  await s.locator('input[name=name]').fill(name);
+  await s.locator(`.pick:has(input[value="${category}"])`).click();
+  await s.locator('input[name=budget]').fill(String(budget));
+  await s.locator('button[type=submit][form]').click();
   await settle();
 }
-const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('yen-wallet:v1')));
+async function addTx({ type, amount, wallet, date, note, to }) {
+  await page.click('.fab');
+  await settle();
+  const s = sheet();
+  await s.locator(`.type-opt:has(input[value="${type}"])`).click();
+  if (date) await s.locator('input[name=date]').fill(date);
+  await s.locator('input[name=amount]').fill(String(amount));
+  await s.locator(`.pick:has(input[name=walletId]) span`, { hasText: wallet }).first().click();
+  if (to) await s.locator(`.pick:has(input[name=toWalletId]) span`, { hasText: to }).first().click();
+  if (note) await s.locator('input[name=note]').fill(note);
+  await s.locator('button[type=submit][form]').click();
+  await settle();
+}
 
 try {
-  console.log(`Testing ${URL_}`);
+  console.log('E2E: Ledger monthly budget');
   await page.goto(URL_);
-  await page.waitForSelector('.empty');
-  ok('Empty state shows on first launch');
-  await shot('01-empty');
+  await page.waitForSelector('.page');
+  assert.match(await text('.empty h3'), /No budget for/);
+  ok('App boots with an empty-month state');
 
-  // ---- validation
-  await page.click('.fab-corner');
-  await sheet().locator('button[type="submit"]').click();
-  assert.match(await sheet().locator('[data-field="name"] .err').textContent(), /name/i);
-  assert.match(await sheet().locator('[data-field="budget"] .err').textContent(), /amount/i);
-  await sheet().locator('input[name="name"]').fill('Food');
-  await sheet().locator('input[name="budget"]').fill('-50');
-  await sheet().locator('button[type="submit"]').click();
-  assert.match(await sheet().locator('[data-field="budget"] .err').textContent(), /numbers only|negative/i);
-  await page.keyboard.press('Escape');
+  /* ---------- Scenario A ---------- */
+  await pickMonth('2026-01');
+  await addWallet('savings', 'Emergency fund', 3000);
+  await addTx({ type: 'saving', amount: 3000, wallet: 'Emergency fund', date: '2026-01-25' });
+  assert.equal(await used('Emergency fund'), 'Saved SAR 3,000.00 of SAR 3,000.00');
+  await page.click('[data-action=month-next]');
   await settle();
-  assert.equal((await stored())?.wallets?.length ?? 0, 0);
-  ok('Empty and negative wallet budgets are rejected');
-
-  // ---- create wallets
-  await addWallet('Food', 100);
-  await addWallet('Shopping', 500);
-  assert.equal(await page.locator('.wallet-card').count(), 2);
-  assert.match(await card('Food').textContent(), /SAR 100\.00/);
-  assert.match(await card('Food').textContent(), /¥4,000/); // remaining in JPY at 40
-  ok('Wallets created (Food SAR 100 = ¥4,000, Shopping SAR 500)');
-
-  // ---- add expenses + deduction
-  await goTab('expenses');
-  await page.click('.fab-center');
-  await sheet().locator('input[name="amount"]').fill('0');
-  await sheet().locator('button[type="submit"]').click();
-  assert.match(await sheet().locator('[data-field="amount"] .err').textContent(), /more than 0/);
-  await page.keyboard.press('Escape');
+  assert.match(await text('.empty h3'), /February 2026/);
+  await addWallet('savings', 'Emergency fund', 2000);
+  await addTx({ type: 'saving', amount: 2000, wallet: 'Emergency fund', date: '2026-02-25' });
+  await page.click('[data-action=month-next]');
   await settle();
-  ok('Zero expense amount is rejected');
-
-  await addExpense(1000, 'Food', 'Ramen');
-  await addExpense(2200, 'Food', 'Sushi');
-  await addExpense(6000, 'Shopping', 'Uniqlo');
-  assert.equal(await page.locator('.row[data-edit-expense]').count(), 3);
-  assert.match(await page.locator('.day-head').first().textContent(), /Today/);
-  await shot('03-expenses');
-  await goTab('wallets');
-  const foodText = await card('Food').textContent();
-  assert.match(foodText, /80%/);
-  assert.match(foodText, /¥3,200/); // spent
-  assert.match(foodText, /SAR 20\.00/); // remaining SAR
-  assert.match(foodText, /¥800/); // remaining JPY
-  ok('Expenses deducted: Food spent ¥3,200 → 80%, remaining SAR 20.00 / ¥800');
-
-  // ---- red state at 80 %
-  assert.ok(await card('Food').evaluate((el) => el.classList.contains('status-alert')));
-  assert.ok(await card('Shopping').evaluate((el) => el.classList.contains('status-ok')));
-  const barColor = await card('Food').locator('.bar-fill').evaluate((el) => getComputedStyle(el).backgroundColor);
-  assert.equal(barColor, 'rgb(208, 59, 59)');
-  ok('Food card is red (incl. progress bar) at the 80% threshold; Shopping stays normal');
-  await shot('02-wallets-alert');
-
-  // ---- persistence across reload
-  await page.reload();
-  await page.waitForSelector('.wallet-card');
-  assert.equal(await page.locator('.wallet-card').count(), 2);
-  assert.ok(await card('Food').evaluate((el) => el.classList.contains('status-alert')));
-  assert.equal((await stored()).expenses.length, 3);
-  ok('After reload: wallets, expenses, balances and red state are restored');
-
-  // ---- edit expense (refund difference)
-  await card('Food').click();
+  assert.match(await text('.empty h3'), /March 2026/);
+  assert.equal(await kpi('total-savings'), 'SAR 5,000.00');
+  await shot('01-march-empty');
+  await page.click('[data-action=copy-month]');
   await settle();
-  await sheet().locator('.row', { hasText: 'Sushi' }).click();
-  await settle();
-  await sheet().locator('input[name="amount"]').fill('1000');
-  await sheet().locator('button[type="submit"]').click();
-  await settle();
-  await page.keyboard.press('Escape');
-  await settle();
-  assert.match(await card('Food').textContent(), /50%/);
-  assert.ok(await card('Food').evaluate((el) => el.classList.contains('status-ok')));
-  ok('Editing Sushi ¥2,200 → ¥1,000 refunds the difference (Food 50%, no longer red)');
+  assert.equal(await used('Emergency fund'), 'Saved SAR 0.00 of SAR 2,000.00');
+  assert.equal(await kpi('total-savings'), 'SAR 5,000.00');
+  ok('Scenario A: March shows total savings SAR 5,000 while its own savings wallet is SAR 0');
 
-  // ---- over budget
-  await goTab('expenses');
-  await addExpense(3000, 'Food', 'Wagyu');
-  await goTab('wallets');
-  assert.ok(await card('Food').evaluate((el) => el.classList.contains('status-over')));
-  assert.match(await card('Food').textContent(), /Over budget by SAR 25\.00/);
-  ok('Exceeding the budget shows "Over budget by SAR 25.00" in red');
+  /* ---------- Scenario B ---------- */
+  await addWallet('expense', 'Food', 500);
+  await addTx({ type: 'expense', amount: 200, wallet: 'Food', date: '2026-03-10', note: 'Groceries' });
+  assert.equal(await remaining('Food'), 'SAR 300.00left');
+  assert.equal(await used('Food'), 'Spent SAR 200.00 of SAR 500.00');
+  assert.equal(await kpi('spent'), 'SAR 200');
+  ok('Scenario B: SAR 200 expense leaves Food at SAR 300');
+
+  /* ---------- Scenario C ---------- */
+  await goTab('transactions');
+  await page.locator('.tx', { hasText: 'Groceries' }).click();
+  await settle();
+  await sheet().locator('[data-act=delete]').click();
+  await settle();
+  await shot('02-confirm-delete');
+  await sheet().locator('[data-ok]').click();
+  await settle();
+  await goTab('dashboard');
+  assert.equal(await remaining('Food'), 'SAR 500.00left');
+  assert.equal(await kpi('spent'), 'SAR 0');
+  ok('Scenario C: deleting the expense (after confirmation) restores Food to SAR 500');
+
+  /* ---------- Scenario D ---------- */
+  await pickMonth('2026-01');
+  await addWallet('income', 'Salary', 5600);
+  await addWallet('expense', 'Food', 1200);
+  await addTx({ type: 'income', amount: 5600, wallet: 'Salary', date: '2026-01-27' });
+  await addTx({ type: 'expense', amount: 1000, wallet: 'Food', date: '2026-01-12', note: 'January food' });
+  const snapshot = async () => ({
+    remaining: await kpi('remaining'),
+    expected: await kpi('expected'),
+    income: await kpi('income'),
+    spent: await kpi('spent'),
+    food: await remaining('Food'),
+    ef: await used('Emergency fund'),
+  });
+  const jan = await snapshot();
+  assert.equal(jan.remaining, 'SAR 1,600.00'); // 5600 − 1000 − 3000 saved
+  await page.click('[data-action=month-next]');
+  await settle();
+  await addWallet('expense', 'Food', 1500);
+  await addTx({ type: 'expense', amount: 1500, wallet: 'Food', date: '2026-02-03' });
+  await walletEl('Food').click();
+  await settle();
+  await sheet().locator('[data-act=edit]').click();
+  await settle();
+  await sheet().locator('input[name=budget]').fill('1800');
+  await sheet().locator('button[type=submit][form]').click();
+  await settle();
+  assert.equal(await remaining('Food'), 'SAR 300.00left');
+  await page.click('[data-action=month-prev]');
+  await settle();
+  assert.deepEqual(await snapshot(), jan);
+  await shot('03-january');
+  ok('Scenario D: working in February leaves January unchanged');
+
+  /* ---------- Scenario E ---------- */
+  await pickMonth('2026-03');
+  const before = await kpi('total-savings');
+  assert.equal(before, 'SAR 5,000.00');
+  await addTx({ type: 'saving', amount: 1000, wallet: 'Emergency fund', date: '2026-03-05' });
+  await addTx({ type: 'withdrawal', amount: 300, wallet: 'Emergency fund', date: '2026-03-20', note: 'Car repair' });
+  assert.equal(await kpi('total-savings'), 'SAR 5,700.00');
+  assert.equal(await used('Emergency fund'), 'Saved SAR 700.00 of SAR 2,000.00');
+  ok('Scenario E: +1,000 saved, −300 withdrawn → cumulative savings up by exactly SAR 700');
+
+  /* ---------- Transfers don't count as savings ---------- */
+  await addWallet('savings', 'Travel fund', 500);
+  await addTx({ type: 'transfer', amount: 200, wallet: 'Emergency fund', to: 'Travel fund', date: '2026-03-21' });
+  assert.equal(await kpi('total-savings'), 'SAR 5,700.00');
+  assert.equal(await used('Travel fund'), 'Saved SAR 200.00 of SAR 500.00');
+  assert.equal(await used('Emergency fund'), 'Saved SAR 500.00 of SAR 2,000.00');
+  ok('Savings transfer moves money between wallets without changing total savings');
+
+  /* ---------- Validation & over budget ---------- */
+  await page.click('.fab');
+  await settle();
+  await sheet().locator('button[type=submit][form]').click();
+  assert.match(await sheet().locator('.form-error').innerText(), /amount greater than zero/);
+  await sheet().locator('.type-opt:has(input[value="income"])').click(); // March has no income wallets
+  assert.match(await sheet().locator('.no-wallets').innerText(), /no income wallets in March 2026/);
+  await sheet().locator('input[name=amount]').fill('50');
+  await sheet().locator('button[type=submit][form]').click();
+  await sheet().locator('.form-error', { hasText: 'Choose a wallet' }).waitFor();
+  await sheet().locator('.sheet-head [data-close]').click();
+  await settle();
+  await addTx({ type: 'withdrawal', amount: 999999, wallet: 'Emergency fund', date: '2026-03-22' }).catch(() => {});
+  await sheet().locator('.form-error', { hasText: 'at most SAR 5,700.00' }).waitFor();
+  await sheet().locator('.sheet-head [data-close]').click();
+  await settle();
+  ok('Form validation: missing amount, missing wallet, withdrawal above total savings');
+
+  await addTx({ type: 'expense', amount: 650, wallet: 'Food', date: '2026-03-11', note: 'Dinner party' });
+  assert.equal(await remaining('Food'), 'SAR 150.00over');
+  assert.ok(await walletEl('Food').evaluate((el) => el.classList.contains('over')));
+  assert.match(await walletEl('Food').innerText(), /OVER BUDGET/i);
   await shot('04-over-budget');
+  ok('Overspending shows a negative balance and an over-budget warning');
 
-  // ---- delete expense (refund)
-  await goTab('expenses');
-  await page.locator('.row', { hasText: 'Wagyu' }).click();
+  /* ---------- Edit transaction ---------- */
+  await goTab('transactions');
+  await page.locator('.tx', { hasText: 'Dinner party' }).click();
   await settle();
-  await sheet().locator('[data-delete]').click();
+  await sheet().locator('input[name=amount]').fill('120');
+  await sheet().locator('button[type=submit][form]').click();
   await settle();
-  await sheet().locator('[data-confirm]').click();
-  await page.waitForTimeout(700);
-  assert.equal(await page.locator('.sheet-wrap.open').count(), 0);
-  assert.equal(await page.locator('.row', { hasText: 'Wagyu' }).count(), 0);
-  await goTab('wallets');
-  assert.match(await card('Food').textContent(), /50%/);
-  ok('Deleting an expense (with confirmation) refunds it to the wallet');
+  await goTab('dashboard');
+  assert.equal(await remaining('Food'), 'SAR 380.00left');
+  ok('Editing a transaction recalculates the wallet');
 
-  // ---- filter
-  await goTab('expenses');
-  await page.locator('.chip[data-filter]', { hasText: 'Shopping' }).click();
+  /* ---------- Search & filters ---------- */
+  await goTab('transactions');
+  await page.click('[data-action=scope]');
   await settle();
-  assert.equal(await page.locator('.row[data-edit-expense]').count(), 1);
-  await page.locator('.chip[data-filter=""]').click();
+  await page.fill('#tx-search', 'january');
+  await page.waitForTimeout(250);
+  assert.equal(await text('#tx-count'), '1 transaction');
+  await page.fill('#tx-search', '');
+  await page.waitForTimeout(250);
+  await page.click('[data-filter=type]');
   await settle();
-  ok('Filter by wallet works');
+  await sheet().locator('[data-v="saving"]').click();
+  await settle();
+  assert.equal(await text('#tx-count'), '3 transactions'); // Jan, Feb, Mar contributions
+  await page.click('[data-filter=wallet]');
+  await settle();
+  await sheet().locator('[data-v="savings|Emergency fund"]').click();
+  await settle();
+  assert.equal(await text('#tx-count'), '3 transactions');
+  await shot('05-transactions-filtered');
+  await page.click('[data-action=clear-filters]');
+  await settle();
+  assert.equal(await page.locator('.tx').count(), 9);
+  ok('Search, type filter, wallet filter and "all months" scope work');
 
-  // ---- settings: rate + threshold + trip dates
-  await page.click('[data-action="settings"]');
-  await settle();
-  await sheet().locator('input[name="rate"]').fill('20');
-  await sheet().locator('input[name="tripStart"]').fill('2026-10-20');
-  await sheet().locator('input[name="tripStart"]').dispatchEvent('change');
-  await sheet().locator('input[name="tripEnd"]').fill('2026-10-30');
-  await sheet().locator('input[name="tripEnd"]').dispatchEvent('change');
-  await shot('06-settings');
-  await page.keyboard.press('Escape');
-  await settle();
-  await goTab('wallets');
-  // Food ¥2,000 at 1 SAR = 20 JPY → SAR 100 of 100 = 100 %.
-  assert.match(await card('Food').textContent(), /100%/);
-  assert.ok(await card('Food').evaluate((el) => el.classList.contains('status-alert')));
-  assert.match(await card('Shopping').textContent(), /SAR 200\.00/); // 500 - 6000/20
-  ok('Changing the rate to 20 recalculates all wallets (Food now 100%)');
-
-  await page.click('[data-action="settings"]');
-  await settle();
-  await sheet().locator('input[name="rate"]').fill('40');
-  await sheet().locator('input[name="threshold"]').fill('50');
-  await sheet().locator('input[name="threshold"]').dispatchEvent('input');
-  await page.keyboard.press('Escape');
-  await settle();
-  assert.ok(await card('Food').evaluate((el) => el.classList.contains('status-alert'))); // 50 % >= 50 %
-  ok('Threshold is adjustable (50% → Food at 50% turns red)');
-
-  // ---- analysis
-  await goTab('analysis');
-  assert.match(await page.locator('#view').textContent(), /Highest spending: Shopping/);
-  assert.match(await page.locator('#view').textContent(), /Suggested daily allowance/);
-  assert.ok(await page.locator('svg.daily .dbar path').count() >= 1);
-  assert.ok(await page.locator('.hbar').count() === 2);
-  await page.locator('svg.daily .dbar').last().click();
-  assert.match(await page.locator('.chart-tip').textContent(), /¥.*SAR/);
-  ok('Analysis shows totals, pace, allowance, both charts (with tap tooltip) and summary');
-  await shot('05-analysis');
-
-  // ---- theme persists
-  await page.click('#theme-toggle');
-  await settle();
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+  /* ---------- Persistence ---------- */
   await page.reload();
-  await page.waitForSelector('.stat');
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
-  assert.equal(await page.locator('.tab.is-active').getAttribute('data-tab'), 'analysis');
-  ok('Dark mode and current tab are remembered after reload');
-  await shot('07-analysis-dark');
-  await goTab('wallets');
-  await shot('08-wallets-dark');
+  await page.waitForSelector('.page');
+  await goTab('dashboard');
+  await pickMonth('2026-03');
+  assert.equal(await kpi('total-savings'), 'SAR 5,700.00');
+  assert.equal(await remaining('Food'), 'SAR 380.00left');
+  await pickMonth('2026-01');
+  assert.deepEqual(await snapshot(), jan);
+  ok('Everything persists across a reload (IndexedDB)');
 
-  // ---- export / import
-  await page.click('[data-action="settings"]');
-  await settle();
-  const [download] = await Promise.all([page.waitForEvent('download'), sheet().locator('[data-act="export"]').click()]);
+  /* ---------- PDF ---------- */
+  await pickMonth('2026-03');
+  await goTab('data');
+  await shot('06-reports');
+  const [pdfDl] = await Promise.all([page.waitForEvent('download'), page.click('[data-action=pdf][data-mode=download]')]);
+  const pdfPath = path.join(shots, 'report-2026-03.pdf');
+  await pdfDl.saveAs(pdfPath);
+  const pdf = fs.readFileSync(pdfPath);
+  assert.equal(pdf.subarray(0, 4).toString(), '%PDF');
+  assert.ok(pdf.length > 4000, 'PDF has content');
+  assert.equal(pdfDl.suggestedFilename(), 'budget-report-2026-03.pdf');
+  ok(`PDF report generated (${Math.round(pdf.length / 1024)} KB)`);
+
+  /* ---------- Backup → clear → restore ---------- */
+  const [jsonDl] = await Promise.all([page.waitForEvent('download'), page.click('[data-action=export-json]')]);
   const backupPath = path.join(shots, 'backup.json');
-  await download.saveAs(backupPath);
+  await jsonDl.saveAs(backupPath);
   const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
-  assert.equal(backup.wallets.length, 2);
-  assert.equal(backup.expenses.length, 3);
-  ok(`Export produced ${download.suggestedFilename()} with 2 wallets / 3 expenses`);
+  assert.equal(backup.app, 'monthly-budget-tracker');
+  assert.equal(backup.transactions.length, 9);
+  await settle();
+  await page.click('[data-action=clear-all]');
+  await settle();
+  const okBtn = sheet().locator('[data-ok]');
+  assert.ok(await okBtn.isDisabled());
+  await sheet().locator('input[name=confirm]').fill('DELETE');
+  await okBtn.click();
+  await settle();
+  assert.match(await text('#storage-status'), /^0 wallets · 0 transactions/);
+  await goTab('dashboard');
+  assert.equal(await kpi('total-savings'), 'SAR 0.00');
+  ok('Clear all data requires typing DELETE and empties every month');
 
-  // ---- delete wallet with confirmation (removes its expenses)
-  await page.keyboard.press('Escape');
+  await goTab('data');
+  await page.setInputFiles('#import-file', backupPath);
   await settle();
-  await card('Food').click();
+  await sheet().locator('[data-ok]').click();
   await settle();
-  await sheet().locator('[data-act="delete"]').click();
-  await settle();
-  await sheet().locator('[data-close]').filter({ hasText: 'Cancel' }).click();
-  await settle();
-  assert.equal(await page.locator('.wallet-card').count(), 2);
-  await sheet().locator('[data-act="delete"]').click();
-  await settle();
-  await sheet().locator('[data-confirm]').click();
-  await page.waitForTimeout(800);
-  assert.equal(await page.locator('.wallet-card').count(), 1);
-  assert.equal(await page.locator('.sheet-wrap.open').count(), 0);
-  assert.equal((await stored()).expenses.length, 1);
-  ok('Delete wallet: Cancel keeps it; Confirm removes it and its expenses');
+  await goTab('dashboard');
+  assert.equal(await kpi('total-savings'), 'SAR 5,700.00');
+  await pickMonth('2026-01');
+  assert.deepEqual(await snapshot(), jan);
+  ok('JSON backup restores all months exactly');
 
-  await page.click('[data-action="settings"]');
-  await settle();
-  await sheet().locator('#import-file').setInputFiles(backupPath);
-  await settle();
-  await sheet().locator('[data-confirm]').click();
-  await page.waitForTimeout(800);
-  assert.equal(await page.locator('.wallet-card').count(), 2);
-  assert.equal((await stored()).expenses.length, 3);
-  ok('Import restores the backup (2 wallets / 3 expenses)');
+  const bad = path.join(shots, 'not-a-backup.json');
+  fs.writeFileSync(bad, '{"hello":1}');
+  await goTab('data');
+  await page.setInputFiles('#import-file', bad);
+  await page.waitForSelector('.toast.error');
+  ok('Invalid backup files are rejected with a message');
 
-  // ---- offline (service worker)
-  await page.evaluate(() => navigator.serviceWorker.ready);
-  await page.reload(); // make sure the page is controlled by the SW
+  /* ---------- Offline ---------- */
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null, null, { timeout: 10000 });
   await context.setOffline(true);
   await page.reload();
-  await page.waitForSelector('.wallet-card');
-  assert.equal(await page.locator('.wallet-card').count(), 2);
+  await page.waitForSelector('.page');
+  await goTab('dashboard');
+  assert.equal(await kpi('total-savings'), 'SAR 5,700.00');
+  await goTab('data');
+  const [offPdf] = await Promise.all([page.waitForEvent('download'), page.click('[data-action=pdf][data-mode=download]')]);
+  assert.ok(offPdf);
   await context.setOffline(false);
-  ok('App loads fully offline from the service worker cache');
+  ok('Works offline: app shell, data and PDF export');
 
-  // ---- reset
-  await page.click('[data-action="settings"]');
-  await settle();
-  await sheet().locator('[data-act="reset"]').click();
-  await settle();
-  await sheet().locator('[data-confirm]').click();
-  await page.waitForTimeout(800);
-  await page.waitForSelector('.empty');
-  assert.equal((await stored()).wallets.length, 0);
-  ok('Reset all data (with confirmation) returns to the empty state');
+  /* ---------- Dark mode & desktop screenshots ---------- */
+  await page.click('[data-action=theme][data-theme=dark]');
+  await goTab('dashboard');
+  await pickMonth('2026-03');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+  await shot('07-dashboard-dark');
+  await page.click('[data-action=theme]').catch(() => {});
+  await goTab('data');
+  await page.click('[data-action=theme][data-theme=light]');
+  ok('Theme switch (dark/light) works and is remembered');
 
-  assert.deepEqual(errors, [], `Console errors: ${errors.join('\n')}`);
-  ok('No console errors');
-  console.log(`\nAll ${step} end-to-end checks passed.`);
-} catch (err) {
+  assert.deepEqual(errors, [], `No page errors: ${errors.join('\n')}`);
+  ok('No JavaScript errors');
+  console.log(`\nAll ${step} end-to-end checks passed. Screenshots in ./screenshots`);
+} catch (e) {
   await shot('FAILED').catch(() => {});
-  console.error('\nE2E FAILED at step', step + 1, '\n', err);
+  console.error('\n✗ E2E failed:', e.message);
+  if (errors.length) console.error('Page errors:', errors);
   process.exitCode = 1;
 } finally {
   await browser.close();

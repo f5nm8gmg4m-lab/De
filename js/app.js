@@ -1,912 +1,1167 @@
 /**
- * app.js — UI: rendering, navigation, sheets (modals) and event handling.
- *
- * Flow: every user action calls `commit(fn)`, which mutates `state`, saves it
- * to localStorage, and re-renders. All money figures are recomputed from raw
- * data on each render (see calc.js), so balances are always consistent.
+ * app.js — the user interface: three pages (Dashboard, Transactions,
+ * Data & Reports), bottom sheets for forms, and app-level wiring
+ * (routing, month selection, theme, service worker).
  */
 import {
-  CURRENCIES,
-  convert,
+  CATEGORIES,
+  CATEGORY_INFO,
+  TX_TYPES,
+  TX_TYPE_KEYS,
+  MONTH_SHORT,
+  addMonths,
+  currentMonthKey,
+  cumulativeSavings,
+  defaultDateFor,
+  formatDate,
   formatMoney,
-  otherCurrency,
-  walletStats,
-  totals,
-  tripStats,
-  dailySeries,
-  todayISO,
-  dayNumber,
-  isValidISODate,
+  isISODate,
+  monthLabel,
+  monthOf,
+  monthSummary,
+  monthsWithData,
   parseAmount,
-  roundMoney,
+  previousBudgetMonth,
+  toInputValue,
+  trend,
+  txForMonth,
+  walletStats,
+  walletsForMonth,
 } from './calc.js';
-import {
-  loadState,
-  saveState,
-  defaultState,
-  normalizeState,
-  exportPayload,
-  nextWalletColor,
-  uid,
-  WALLET_COLORS,
-  STORAGE_KEY,
-} from './store.js';
-import { walletBars, dailyBars, bindDailyChart } from './charts.js';
+import { createStore, parseBackup, ValidationError, CURRENCIES } from './store.js';
+import { openIndexedDB, memoryAdapter } from './db.js';
+import { esc, icon, toast, openSheet, confirmDialog, setFormError, saveFile, CATEGORY_ICON, TYPE_ICON } from './ui.js';
+import { breakdownBars, trendChart } from './charts.js';
 
-/* =================================================================== state */
+/* ------------------------------------------------------------------ */
+/* Boot                                                                */
+/* ------------------------------------------------------------------ */
 
-let state = loadState();
-let saveWarned = false;
-
-/** Apply a change, persist it immediately, then re-render. */
-function commit(mutator) {
-  mutator(state);
-  const ok = saveState(state);
-  if (!ok && !saveWarned) {
-    saveWarned = true;
-    toast('Could not save — storage is full or blocked (private mode?)', 'error');
-  }
-  render();
+let db;
+let storageWarning = null;
+try {
+  db = await openIndexedDB();
+} catch (e) {
+  console.error(e);
+  db = memoryAdapter();
+  storageWarning = 'Storage is unavailable in this browser mode (private browsing?). Changes will be lost when you close the app.';
 }
+const store = createStore(db);
+const S = store.state;
 
-const walletById = (id) => state.wallets.find((w) => w.id === id);
-const stats = (w) => walletStats(w, state.expenses, state.settings);
-
-/* ================================================================= helpers */
-
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-const esc = (s) =>
-  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const money = formatMoney;
-const pctText = (p) => `${p >= 10 || p === 0 ? Math.round(p) : p.toFixed(1)}%`;
-
-/** Inline SVG icons (stroke-based, inherit currentColor). */
-const ICON = {
-  wallet: '<path d="M3 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v1h1a1 1 0 0 1 1 1v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M15 13h2"/><path d="M3 8h16"/>',
-  list: '<path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>',
-  chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
-  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
-  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
-  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>',
-  close: '<path d="M6 6l12 12M18 6L6 18"/>',
-  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
-  trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>',
-  alert: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.01"/>',
-  download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
-  upload: '<path d="M12 21V9M7 14l5-5 5 5M5 3h14"/>',
-  reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
-  check: '<path d="M5 12l5 5L20 7"/>',
+const ui = {
+  page: 'dashboard',
+  month: currentMonthKey(),
+  filters: { scope: 'month', type: '', category: '', wallet: '', q: '' },
 };
-const icon = (name, cls = '') =>
-  `<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICON[name]}</svg>`;
 
-/** Human label for a day: Today / Yesterday / Wed, Oct 21 (2025). */
-function dayLabel(iso) {
-  const diff = dayNumber(todayISO()) - dayNumber(iso);
-  if (diff === 0) return 'Today';
-  if (diff === 1) return 'Yesterday';
-  if (diff === -1) return 'Tomorrow';
-  const [y, m, d] = iso.split('-').map(Number);
-  const date = new Date(y, m - 1, d);
-  const opts = { weekday: 'short', month: 'short', day: 'numeric' };
-  if (y !== new Date().getFullYear()) opts.year = 'numeric';
-  return date.toLocaleDateString('en-US', opts);
-}
+const view = document.getElementById('view');
+const fab = document.querySelector('.fab');
+const PAGES = { dashboard: 'Dashboard', transactions: 'Transactions', data: 'Data & Reports' };
 
-/* ======================================================= progress bar anim */
+const warnAt = () => (S.settings.warnAt || 80) / 100;
+const m = (v, o = {}) => formatMoney(v, { currency: S.settings.currency, ...o });
+const mShort = (v) => {
+  const a = Math.abs(v / 100);
+  const s = a >= 1e6 ? `${+(a / 1e6).toFixed(1)}M` : a >= 1e3 ? `${+(a / 1e3).toFixed(1)}k` : `${Math.round(a)}`;
+  return (v < 0 ? '-' : '') + s;
+};
+const catColor = (c) => `var(--c-${c})`;
+const walletById = (id) => S.wallets.find((w) => w.id === id);
 
-// Remember each bar's last width so re-renders animate from old -> new value
-// instead of jumping (and first paint animates from 0).
-const barMemory = new Map();
-function animateBars(root) {
-  const fills = $$('[data-bar]', root);
-  fills.forEach((el) => {
-    el.style.width = `${barMemory.get(el.dataset.bar) ?? 0}%`;
-  });
-  requestAnimationFrame(() =>
-    requestAnimationFrame(() => {
-      fills.forEach((el) => {
-        el.style.width = `${el.dataset.w}%`;
-        barMemory.set(el.dataset.bar, Number(el.dataset.w));
-      });
-    }),
-  );
-}
-const bar = (key, pct, extra = '') =>
-  `<div class="bar ${extra}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><div class="bar-fill" data-bar="${key}" data-w="${Math.min(100, Math.max(0, pct)).toFixed(2)}"></div></div>`;
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
 
-/* =================================================================== theme */
+function render({ keepScroll = true } = {}) {
+  const y = window.scrollY;
+  document.body.dataset.page = ui.page;
+  document.getElementById('page-title').textContent = PAGES[ui.page];
+  document.getElementById('month-label').textContent = monthLabel(ui.month);
+  document.querySelectorAll('.tab').forEach((t) => (t.dataset.tab === ui.page ? t.setAttribute('aria-current', 'page') : t.removeAttribute('aria-current')));
+  fab.hidden = ui.page === 'data';
 
-const media = window.matchMedia('(prefers-color-scheme: dark)');
-const resolvedTheme = () =>
-  state.settings.theme === 'system' ? (media.matches ? 'dark' : 'light') : state.settings.theme;
-
-function applyTheme(animate = false) {
-  const root = document.documentElement;
-  if (animate) {
-    root.classList.add('theme-anim');
-    clearTimeout(applyTheme.t);
-    applyTheme.t = setTimeout(() => root.classList.remove('theme-anim'), 450);
+  if (ui.page === 'dashboard') view.innerHTML = `<div class="page">${renderDashboard()}</div>`;
+  else if (ui.page === 'transactions') {
+    view.innerHTML = `<div class="page">${renderTransactionsPage()}</div>`;
+    renderTxResults();
+  } else {
+    view.innerHTML = `<div class="page">${renderDataPage()}</div>`;
+    mountDataPage();
   }
-  const t = resolvedTheme();
-  root.dataset.theme = t;
-  $('meta[name="theme-color"]')?.setAttribute('content', t === 'dark' ? '#121214' : '#f6f6f3');
-  const btn = $('#theme-toggle');
-  if (btn) {
-    btn.innerHTML = icon(t === 'dark' ? 'sun' : 'moon');
-    btn.setAttribute('aria-label', t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode');
-  }
-}
-media.addEventListener?.('change', () => state.settings.theme === 'system' && applyTheme(true));
-
-/* =================================================================== pages */
-
-const TITLES = { wallets: 'Wallets', expenses: 'Expenses', analysis: 'Analysis' };
-
-function render() {
-  const tab = state.ui.tab;
-  $('#page-title').textContent = TITLES[tab];
-  $$('.tab').forEach((b) => {
-    const on = b.dataset.tab === tab;
-    b.classList.toggle('is-active', on);
-    b.setAttribute('aria-current', on ? 'page' : 'false');
-  });
-  document.body.dataset.page = tab;
-
-  const view = $('#view');
-  view.innerHTML = tab === 'wallets' ? walletsPage() : tab === 'expenses' ? expensesPage() : analysisPage();
-  animateBars(view);
-  if (tab === 'analysis') {
-    const daily = $('#daily-chart');
-    if (daily) bindDailyChart(daily);
-  }
-  // Keep any open "live" sheet (e.g. wallet details) in sync.
-  sheets.forEach((s) => s.refresh?.());
+  if (keepScroll) window.scrollTo(0, y);
 }
 
-function emptyState(emoji, title, text, action = '') {
-  return `<div class="empty"><div class="empty-art" aria-hidden="true">${emoji}</div><h2>${title}</h2><p>${text}</p>${action}</div>`;
-}
+/* ---------------- Dashboard ---------------- */
 
-/* ---------------------------------------------------------------- wallets */
+function renderDashboard() {
+  const s = monthSummary(ui.month, S.wallets, S.transactions);
+  const total = cumulativeSavings(S.transactions);
+  const mw = walletsForMonth(S.wallets, ui.month);
+  const mt = txForMonth(S.transactions, ui.month);
 
-function walletCard(w) {
-  const s = stats(w);
-  const other = otherCurrency(w.budgetCurrency);
-  const remB = w.budgetCurrency === 'SAR' ? s.remainingSAR : s.remainingJPY;
-  const remO = other === 'SAR' ? s.remainingSAR : s.remainingJPY;
-  const spentO = w.spendCurrency === w.budgetCurrency ? (other === 'SAR' ? s.spentSAR : s.spentJPY) : s.spentBudget;
-  const spentOCur = w.spendCurrency === w.budgetCurrency ? other : w.budgetCurrency;
-  let badge = '';
-  if (s.over) badge = `<span class="badge badge-danger">${icon('alert')}Over budget by ${money(-s.remainingBudget, w.budgetCurrency)}</span>`;
-  else if (s.alert) badge = `<span class="badge badge-danger">${icon('alert')}Alert · ${pctText(s.pct)} used</span>`;
+  const leftPct = s.income > 0 ? Math.round((Math.max(0, s.actualRemaining) / s.income) * 100) : 0;
+  const base = Math.max(s.income, s.outflow, 1);
+  const segs = [
+    ['expense', 'Expenses', s.expense],
+    ['debt', 'Debt', s.debt],
+    ['bill', 'Bills', s.bill],
+    ['savings', 'Savings', Math.max(0, s.netSavings)],
+    ['left', 'Left', Math.max(0, s.actualRemaining)],
+  ];
+  const hasMoney = s.income > 0 || s.outflow > 0;
 
-  return `<button class="card wallet-card status-${s.status}" data-open-wallet="${w.id}" style="--c:${w.color}">
-    <div class="wc-top">
-      <span class="wc-name"><i class="dot"></i>${esc(w.name)}</span>
-      <span class="wc-pct">${pctText(s.pct)}</span>
-    </div>
-    ${bar(`w-${w.id}`, s.pct)}
-    <div class="wc-grid">
-      <div><span class="lbl">Spent</span><b>${money(s.spentSpend, w.spendCurrency)}</b><small>${money(spentO, spentOCur)}</small></div>
-      <div class="ta-r"><span class="lbl">Remaining</span><b class="${remB < 0 ? 'neg' : ''}">${money(remB, w.budgetCurrency)}</b><small>${money(remO, other)}</small></div>
-    </div>
-    <div class="wc-foot"><span>Budget ${money(w.budget, w.budgetCurrency)}</span>${badge}</div>
-  </button>`;
-}
+  const hero = `
+    <section class="hero" aria-label="Actual remaining salary">
+      <div class="eyebrow">Actual remaining salary</div>
+      <div class="hero-amount num ${s.actualRemaining < 0 ? 'negative' : ''}" data-kpi="remaining">${esc(m(s.actualRemaining))}</div>
+      <div class="hero-sub">${
+        s.income > 0
+          ? `<b>${leftPct}%</b> of ${esc(m(s.income, { decimals: false }))} income left`
+          : s.outflow > 0
+            ? 'No income recorded this month yet'
+            : 'Record income and spending to see what’s left'
+      }</div>
+      ${
+        hasMoney
+          ? `<div class="usage">
+        <div class="usage-bar" role="img" aria-label="How this month's income is used">${segs
+          .filter(([, , v]) => v > 0)
+          .map(([k, , v]) => `<span class="sw-${k}" style="flex-basis:${(v / base) * 100}%"></span>`)
+          .join('')}</div>
+        <div class="usage-legend">${segs
+          .filter(([k, , v]) => v > 0 || k === 'left')
+          .map(([k, label, v]) => `<span><i class="sw-${k}"></i>${label} <b class="num">${esc(mShort(v))}</b></span>`)
+          .join('')}</div>
+      </div>`
+          : ''
+      }
+    </section>`;
 
-function walletsPage() {
-  if (!state.wallets.length) {
-    return emptyState(
-      '👛',
-      'No wallets yet',
-      'Create a wallet for each kind of spending — Food, Shopping, Transport… Set the budget in riyals and spend in yen.',
-      `<button class="btn btn-primary" data-action="new-wallet">${icon('plus')}Create your first wallet</button>`,
-    );
-  }
-  const t = totals(state.wallets, state.expenses, state.settings);
-  const alerts = state.wallets.filter((w) => stats(w).alert).length;
-  return `<section class="summary card">
-      <div class="summary-row">
-        <div><span class="lbl">Total remaining</span><b class="big ${t.remainingSAR < 0 ? 'neg' : ''}">${money(t.remainingSAR, 'SAR')}</b><small>${money(t.remainingJPY, 'JPY')}</small></div>
-        <div class="ta-r"><span class="lbl">Spent</span><b>${pctText(t.pct)}</b><small>of ${money(t.budgetSAR, 'SAR')}</small></div>
+  const kpis = `
+    <div class="kpi-grid">
+      <button class="kpi" data-action="explain" style="text-align:left">
+        <div class="kpi-label"><span class="dot" style="background:var(--accent)"></span>Expected end of month ${icon('info', 'icon-sm')}</div>
+        <div class="kpi-value num ${s.expectedBalance < 0 ? 'negative' : ''}" data-kpi="expected">${esc(m(s.expectedBalance, { decimals: false }))}</div>
+        <div class="kpi-note">Based on your budgets</div>
+      </button>
+      <div class="kpi">
+        <div class="kpi-label"><span class="dot bg-income"></span>Total income</div>
+        <div class="kpi-value num" data-kpi="income">${esc(m(s.income, { decimals: false }))}</div>
+        <div class="kpi-note">${s.planned.income ? `of ${esc(m(s.planned.income, { decimals: false }))} expected` : 'This month'}</div>
       </div>
-      ${bar('total-home', t.pct, t.pct >= state.settings.threshold ? 'is-danger' : '')}
-      <p class="muted tiny rate-line">1 SAR = ${state.settings.rate} JPY${alerts ? ` · <span class="danger-text">${alerts} wallet${alerts > 1 ? 's' : ''} need${alerts > 1 ? '' : 's'} attention</span>` : ''}</p>
-    </section>
-    <section class="wallet-list">${state.wallets.map(walletCard).join('')}</section>`;
-}
-
-/* --------------------------------------------------------------- expenses */
-
-function sortedExpenses(list) {
-  return [...list].sort((a, b) => (a.date === b.date ? b.createdAt - a.createdAt : a.date < b.date ? 1 : -1));
-}
-
-/** Expenses grouped by day (newest first) with a per-day total. */
-function expenseGroups(list) {
-  const groups = [];
-  for (const e of sortedExpenses(list)) {
-    let g = groups[groups.length - 1];
-    if (!g || g.date !== e.date) groups.push((g = { date: e.date, items: [], totalJPY: 0 }));
-    g.items.push(e);
-    g.totalJPY += convert(e.amount, e.currency, 'JPY', state.settings.rate);
-  }
-  return groups
-    .map(
-      (g) => `<section class="day-group">
-        <h3 class="day-head"><span>${dayLabel(g.date)}</span><span>${money(g.totalJPY, 'JPY')}</span></h3>
-        <div class="card list">${g.items.map(expenseRow).join('')}</div>
-      </section>`,
-    )
-    .join('');
-}
-
-function expenseRow(e) {
-  const w = walletById(e.walletId);
-  const alt = otherCurrency(e.currency);
-  return `<button class="row" data-edit-expense="${e.id}" style="--c:${w.color}">
-    <i class="dot"></i>
-    <span class="row-main"><b>${esc(e.note) || esc(w.name)}</b><small>${esc(w.name)}</small></span>
-    <span class="row-amt"><b>${money(e.amount, e.currency)}</b><small>${money(convert(e.amount, e.currency, alt, state.settings.rate), alt)}</small></span>
-  </button>`;
-}
-
-function expensesPage() {
-  if (!state.wallets.length) {
-    return emptyState(
-      '🧾',
-      'Create a wallet first',
-      'Expenses are taken from a wallet. Add one (e.g. Food) and then log your yen spending here.',
-      `<button class="btn btn-primary" data-action="new-wallet">${icon('plus')}Create a wallet</button>`,
-    );
-  }
-  const f = state.ui.filterWalletId;
-  const list = f ? state.expenses.filter((e) => e.walletId === f) : state.expenses;
-  const chips = `<div class="chips" role="tablist" aria-label="Filter by wallet">
-      <button class="chip ${!f ? 'is-on' : ''}" data-filter="">All</button>
-      ${state.wallets.map((w) => `<button class="chip ${f === w.id ? 'is-on' : ''}" data-filter="${w.id}" style="--c:${w.color}"><i class="dot"></i>${esc(w.name)}</button>`).join('')}
+      <div class="kpi">
+        <div class="kpi-label"><span class="dot bg-expense"></span>Total spent</div>
+        <div class="kpi-value num" data-kpi="spent">${esc(m(s.spent, { decimals: false }))}</div>
+        <div class="kpi-note">${s.planned.expense ? `of ${esc(m(s.planned.expense, { decimals: false }))} budgeted` : 'Expenses this month'}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label"><span class="dot bg-bill"></span>Debt &amp; bills paid</div>
+        <div class="kpi-value num" data-kpi="debtbills">${esc(m(s.debt + s.bill, { decimals: false }))}</div>
+        <div class="kpi-note">${esc(m(s.debt, { decimals: false }))} debt · ${esc(m(s.bill, { decimals: false }))} bills</div>
+      </div>
+      <div class="kpi wide">
+        <div class="kpi-icon">${icon('piggy')}</div>
+        <div class="kpi-body">
+          <div class="kpi-label" style="color:var(--ink-2)">Total savings · all months</div>
+          <div class="kpi-value num ${total < 0 ? 'negative' : ''}" data-kpi="total-savings">${esc(m(total))}</div>
+          <div class="kpi-note">${s.netSavings ? `${esc(m(s.netSavings, { sign: true }))} in ${MONTH_SHORT[+ui.month.slice(5) - 1]}` : `Nothing saved in ${MONTH_SHORT[+ui.month.slice(5) - 1]} yet`}</div>
+        </div>
+      </div>
     </div>`;
-  if (!list.length) {
-    return (
-      chips +
-      emptyState(
-        '🍜',
-        f ? 'No expenses in this wallet' : 'No expenses yet',
-        f ? 'Nothing spent from this wallet so far.' : 'Tap the + button to log your first purchase in yen.',
-      )
-    );
+
+  let notices = '';
+  if (storageWarning) notices += `<div class="callout" style="margin-top:12px">${icon('alert')}<div>${esc(storageWarning)}</div></div>`;
+  const last = S.settings.lastBackupAt ? new Date(S.settings.lastBackupAt) : null;
+  if (S.transactions.length >= 10 && (!last || Date.now() - last.getTime() > 30 * 864e5)) {
+    notices += `<button class="callout info" style="margin-top:12px;width:100%;text-align:left" data-action="goto-backup">${icon('shield')}<div><b>Back up your data.</b> ${
+      last ? `Last backup was ${daysAgo(last)}.` : 'You haven’t made a backup yet.'
+    } Tap to export a copy.</div></button>`;
   }
-  const totalJPY = list.reduce((s, e) => s + convert(e.amount, e.currency, 'JPY', state.settings.rate), 0);
-  return `${chips}<p class="muted tiny list-meta">${list.length} expense${list.length > 1 ? 's' : ''} · ${money(totalJPY, 'JPY')} · ${money(totalJPY / state.settings.rate, 'SAR')}</p>${expenseGroups(list)}`;
+
+  let body;
+  if (!mw.length) {
+    const prev = previousBudgetMonth(S.wallets, ui.month);
+    body = `
+      <section class="section card empty">
+        <div class="empty-art">${icon('wallet')}</div>
+        <h3>No budget for ${esc(monthLabel(ui.month))}</h3>
+        <p>Each month has its own wallets and budgets. ${prev ? 'Start from last month’s structure, or build a fresh one.' : 'Create wallets for your income, expenses, bills, debt and savings.'}</p>
+        <div class="empty-actions">
+          ${prev ? `<button class="btn btn-primary" data-action="copy-month" data-from="${prev}">${icon('copy')}Copy budget from ${esc(monthLabel(prev))}</button>` : ''}
+          <button class="btn ${prev ? 'btn-soft' : 'btn-primary'}" data-action="starter">${icon('sparkle')}Use suggested wallets</button>
+          <button class="btn btn-soft" data-action="new-wallet">${icon('plus')}Add a wallet</button>
+        </div>
+        ${mt.length ? '' : ''}
+      </section>`;
+  } else {
+    body = CATEGORIES.map((cat) => renderCategory(cat, mw, mt)).join('');
+    const prev = previousBudgetMonth(S.wallets, ui.month);
+    if (prev) {
+      body += `<div class="section" style="text-align:center"><button class="btn btn-ghost btn-sm" data-action="copy-month" data-from="${prev}">${icon('copy', 'icon-sm')}Copy missing wallets from ${esc(monthLabel(prev))}</button></div>`;
+    }
+  }
+  return hero + kpis + notices + body;
 }
 
-/* --------------------------------------------------------------- analysis */
-
-function stat(label, sar, jpy, cls = '') {
-  return `<div class="stat ${cls}"><span class="lbl">${label}</span><b>${money(sar, 'SAR')}</b><small>${money(jpy, 'JPY')}</small></div>`;
-}
-
-/** Inner width available to a chart inside a card on the current screen. */
-function chartWidth() {
-  const w = $('#view')?.clientWidth || 360;
-  return Math.max(260, Math.min(640, w) - 32 - 32 + 8);
-}
-
-function analysisPage() {
-  if (!state.wallets.length) {
-    return emptyState('📊', 'Nothing to analyse yet', 'Create wallets and add expenses to see your spending breakdown.',
-      `<button class="btn btn-primary" data-action="new-wallet">${icon('plus')}Create a wallet</button>`);
-  }
-  const today = todayISO();
-  const t = tripStats(state.wallets, state.expenses, state.settings, today);
-  const ws = state.wallets.map((w) => ({ w, s: stats(w) }));
-
-  // Pace section.
-  let pace = `<div class="stat-grid">
-      <div class="stat"><span class="lbl">Avg per day</span><b>${money(t.avgDailySAR, 'SAR')}</b><small>${money(t.avgDailyJPY, 'JPY')} · ${t.elapsedDays} day${t.elapsedDays === 1 ? '' : 's'}</small></div>`;
-  if (t.daysLeft != null) {
-    pace += `<div class="stat"><span class="lbl">Days left</span><b>${t.daysLeft}</b><small>${t.phase === 'after' ? 'Trip has ended' : t.phase === 'before' ? 'Trip not started yet' : 'including today'}</small></div>
-      <div class="stat span-2 accent"><span class="lbl">Suggested daily allowance</span><b>${t.daysLeft ? money(t.dailyAllowanceSAR, 'SAR') : '—'}</b><small>${t.daysLeft ? `${money(t.dailyAllowanceJPY, 'JPY')} per day for the rest of the trip` : 'No days left in the trip'}</small></div>`;
-  }
-  pace += '</div>';
-  if (t.daysLeft == null) {
-    pace += `<p class="hint">Set your trip dates in <button class="link" data-action="settings">Settings</button> to see days left and a suggested daily allowance.</p>`;
-  }
-
-  // Spending by wallet, biggest first (colour stays with the wallet).
-  const rows = ws
-    .map(({ w, s }) => ({ name: w.name, color: w.color, sar: s.spentSAR, jpy: s.spentJPY }))
-    .sort((a, b) => b.sar - a.sar);
-  const hasSpend = rows.some((r) => r.sar > 0);
-
-  const series = dailySeries(state.wallets, state.expenses, state.settings, today);
-
-  // Summary.
-  const top = rows[0];
-  const counts = { ok: 0, alert: 0, over: 0 };
-  ws.forEach(({ s }) => counts[s.status]++);
-  let paceMsg = '';
-  if (t.tripElapsedPct != null && t.phase !== 'before') {
-    const diff = t.pct - t.tripElapsedPct;
-    paceMsg = `<li>${icon(diff > 5 ? 'alert' : 'check')}<span>You've used <b>${pctText(t.pct)}</b> of your budget with <b>${pctText(t.tripElapsedPct)}</b> of the trip done — ${diff > 5 ? '<b class="danger-text">spending faster than planned</b>' : '<b class="ok-text">on track</b>'}.</span></li>`;
-  }
-
-  return `<section class="card section">
-      <h2 class="section-title">Overview</h2>
-      <div class="stat-grid three">
-        ${stat('Budget', t.budgetSAR, t.budgetJPY)}
-        ${stat('Spent', t.spentSAR, t.spentJPY)}
-        ${stat('Remaining', t.remainingSAR, t.remainingJPY, t.remainingSAR < 0 ? 'is-neg' : '')}
+function renderCategory(cat, mw, mt) {
+  const info = CATEGORY_INFO[cat];
+  const list = mw.filter((w) => w.category === cat).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const stats = list.map((w) => walletStats(w, mt, warnAt()));
+  const tb = stats.reduce((a, s) => a + s.budget, 0);
+  const tu = stats.reduce((a, s) => a + s.used, 0);
+  return `
+    <section class="section" data-category="${cat}">
+      <div class="cat-head">
+        <span class="cat-badge bg-${cat}">${icon(CATEGORY_ICON[cat])}</span>
+        <div>
+          <h2 class="cat-title">${info.label}</h2>
+          <div class="cat-meta num">${list.length ? `${info.usedLabel} ${esc(m(tu, { decimals: false }))} of ${esc(m(tb, { decimals: false }))}` : 'No wallets yet'}</div>
+        </div>
+        <button class="cat-add" data-action="new-wallet" data-category="${cat}" aria-label="Add ${info.single.toLowerCase()} wallet">${icon('plus')}Wallet</button>
       </div>
-      ${bar('total-analysis', t.pct, t.pct >= state.settings.threshold ? 'is-danger' : '')}
-      <p class="muted tiny">${pctText(t.pct)} of total budget spent</p>
-    </section>
-
-    <section class="card section"><h2 class="section-title">Daily pace</h2>${pace}</section>
-
-    <section class="card section">
-      <h2 class="section-title">Spending by wallet</h2>
-      ${hasSpend ? walletBars(rows) : '<p class="muted">No spending yet.</p>'}
-    </section>
-
-    <section class="card section" id="daily-chart">
-      <h2 class="section-title">Spending per day</h2>
-      ${series.length && series.some((d) => d.sar > 0) ? `${dailyBars(series, state.settings.rate, today, chartWidth())}<p class="muted tiny">Tap a bar for details.</p>` : '<p class="muted">No spending yet.</p>'}
-    </section>
-
-    <section class="card section">
-      <h2 class="section-title">Summary</h2>
-      <ul class="summary-list">
-        ${hasSpend ? `<li>${icon('chart')}<span>Highest spending: <b>${esc(top.name)}</b> — ${money(top.jpy, 'JPY')} (${money(top.sar, 'SAR')})</span></li>` : ''}
-        <li>${icon('wallet')}<span><b>${counts.ok}</b> on track · <b class="${counts.alert ? 'danger-text' : ''}">${counts.alert}</b> near limit · <b class="${counts.over ? 'danger-text' : ''}">${counts.over}</b> over budget</span></li>
-        ${paceMsg}
-        <li>${icon('list')}<span><b>${state.expenses.length}</b> expense${state.expenses.length === 1 ? '' : 's'} logged</span></li>
-      </ul>
+      <div class="wallet-list">
+        ${
+          stats.length
+            ? stats.map(walletCard).join('')
+            : `<button class="cat-empty" data-action="new-wallet" data-category="${cat}">+ Add your first ${info.label.toLowerCase()} wallet</button>`
+        }
+      </div>
     </section>`;
 }
 
-/* ================================================================== sheets */
-
-/**
- * Bottom-sheet modals. Each open sheet adds a history entry so the phone's
- * back button / gesture closes the top sheet instead of leaving the app.
- */
-const sheets = [];
-
-function openSheet({ title, body, className = '', onMount, refresh }) {
-  const el = document.createElement('div');
-  el.className = 'sheet-wrap';
-  el.innerHTML = `<div class="sheet-backdrop" data-close></div>
-    <div class="sheet ${className}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-      <div class="sheet-grip" aria-hidden="true"></div>
-      <header class="sheet-head"><h2>${esc(title)}</h2><button class="icon-btn" data-close aria-label="Close">${icon('close')}</button></header>
-      <div class="sheet-body">${body}</div>
-    </div>`;
-  document.body.appendChild(el);
-  const sheet = { el, refresh: refresh ? () => refresh(sheet) : null, prevFocus: document.activeElement };
-  sheets.push(sheet);
-  history.pushState({ depth: sheets.length }, '');
-  document.body.classList.add('has-sheet');
-  requestAnimationFrame(() => el.classList.add('open'));
-  $$('[data-close]', el).forEach((b) => b.addEventListener('click', () => closeSheets(1)));
-  onMount?.(el, sheet);
-  return sheet;
+function walletCard(st) {
+  const { wallet: w, budget, used, remaining, ratio, pct, state, outflow } = st;
+  const info = CATEGORY_INFO[w.category];
+  let right;
+  if (outflow) right = remaining >= 0 ? `${esc(m(remaining))}<small>left</small>` : `${esc(m(-remaining))}<small>over</small>`;
+  else if (state === 'done') right = `${esc(m(used))}<small>${w.category === 'income' ? 'received' : 'saved'}</small>`;
+  else right = `${esc(m(Math.max(0, remaining)))}<small>${info.leftLabel}</small>`;
+  const flag =
+    state === 'over'
+      ? `<span class="flag flag-over">${icon('alert')}Over budget</span>`
+      : state === 'warn'
+        ? `<span class="flag flag-warn">${icon('alert')}${pct}% used</span>`
+        : state === 'done'
+          ? `<span class="flag flag-done">${icon('check')}${w.category === 'income' ? 'Received' : w.category === 'savings' ? 'Goal met' : 'Paid'}</span>`
+          : '';
+  const width = Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio * 100)) : used > 0 ? 100 : 0;
+  return `
+    <button class="wallet ${state}" data-action="wallet" data-id="${w.id}" data-wallet-name="${esc(w.name)}">
+      <div class="w-top"><span class="w-name">${esc(w.name)}</span><span class="w-left num" data-field="remaining">${right}</span></div>
+      <div class="w-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(width)}" aria-label="${esc(w.name)} ${pct ?? 0}% used"><span style="width:${width}%;background:${catColor(w.category)}"></span></div>
+      <div class="w-bottom">
+        <span class="num" data-field="used">${info.usedLabel} ${esc(m(used))} of ${esc(m(budget))}</span>
+        ${flag || `<span class="w-pct num" data-field="pct">${pct == null ? '—' : `${pct}%`}</span>`}
+      </div>
+    </button>`;
 }
 
-/** Close the top `n` sheets (goes back in history; popstate does the work). */
-function closeSheets(n = 1) {
-  n = Math.min(n, sheets.length);
-  if (n > 0) history.go(-n);
+/* ---------------- Transactions page ---------------- */
+
+const TYPE_TONE = { income: 'income', withdrawal: 'savings', saving: 'savings', transfer: 'savings', expense: 'expense', debt: 'debt', bill: 'bill' };
+
+function renderTransactionsPage() {
+  const f = ui.filters;
+  const chip = (key, label, active) =>
+    `<button class="chip ${active ? 'active' : ''}" data-action="filter" data-filter="${key}">${esc(label)}${icon('down', 'icon-sm')}</button>`;
+  const walletLabel = f.wallet ? f.wallet.split('|').slice(1).join('|') : 'Wallet';
+  return `
+    <div class="search">
+      ${icon('search')}
+      <input type="search" id="tx-search" placeholder="Search transactions" value="${esc(f.q)}" autocomplete="off" enterkeyhint="search" aria-label="Search transactions">
+      <button class="icon-btn clear-search" data-action="clear-search" aria-label="Clear search" ${f.q ? '' : 'hidden'}>${icon('x', 'icon-sm')}</button>
+    </div>
+    <div class="chips" role="toolbar" aria-label="Filters">
+      <button class="chip ${f.scope === 'month' ? 'active' : ''}" data-action="scope" aria-pressed="${f.scope === 'month'}">${icon('calendar', 'icon-sm')}${f.scope === 'month' ? esc(monthLabel(ui.month, true)) : 'All months'}</button>
+      ${chip('type', f.type ? TX_TYPES[f.type].label : 'Type', !!f.type)}
+      ${chip('category', f.category ? CATEGORY_INFO[f.category].label : 'Category', !!f.category)}
+      ${chip('wallet', walletLabel, !!f.wallet)}
+      ${f.type || f.category || f.wallet || f.q ? `<button class="chip" data-action="clear-filters">${icon('x', 'icon-sm')}Clear</button>` : ''}
+    </div>
+    <div id="tx-results"></div>`;
 }
 
-function removeSheetsTo(depth) {
-  while (sheets.length > depth) {
-    const s = sheets.pop();
-    s.el.classList.remove('open');
-    s.el.classList.add('closing');
-    setTimeout(() => s.el.remove(), 250);
-    s.prevFocus?.focus?.({ preventScroll: true });
-  }
-  if (!sheets.length) document.body.classList.remove('has-sheet');
-}
-
-window.addEventListener('popstate', (e) => removeSheetsTo(e.state?.depth ?? 0));
-
-/** Promise-based confirmation dialog. */
-function confirmSheet({ title, message, confirmLabel = 'Confirm', danger = true }) {
-  return new Promise((resolve) => {
-    let answer = false;
-    openSheet({
-      title,
-      className: 'sheet-confirm',
-      body: `<p class="confirm-msg">${message}</p>
-        <div class="btn-row">
-          <button class="btn btn-ghost" data-close>Cancel</button>
-          <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-confirm>${confirmLabel}</button>
-        </div>`,
-      onMount(el) {
-        $('[data-confirm]', el).addEventListener('click', () => {
-          answer = true;
-          closeSheets(1);
-        });
-        // Resolve once the sheet has actually closed (Cancel, backdrop, back
-        // button or Confirm), so callers see an accurate sheet stack.
-        const obs = new MutationObserver(() => {
-          if (!el.classList.contains('closing')) return;
-          obs.disconnect();
-          resolve(answer);
-        });
-        obs.observe(el, { attributes: true });
-        setTimeout(() => $('[data-confirm]', el).focus(), 50);
-      },
-    });
+function filteredTransactions() {
+  const f = ui.filters;
+  const q = f.q.trim().toLowerCase();
+  return S.transactions.filter((t) => {
+    if (f.scope === 'month' && t.month !== ui.month) return false;
+    if (f.type && t.type !== f.type) return false;
+    const w = walletById(t.walletId);
+    const to = t.toWalletId ? walletById(t.toWalletId) : null;
+    if (f.category && TX_TYPES[t.type].category !== f.category) return false;
+    if (f.wallet) {
+      const key = (x) => x && `${x.category}|${x.name.toLowerCase()}`;
+      if (key(w) !== f.wallet.toLowerCase() && key(to) !== f.wallet.toLowerCase()) return false;
+    }
+    if (q) {
+      const hay = [t.note, w?.name, to?.name, TX_TYPES[t.type].label, w && CATEGORY_INFO[w.category].label, toInputValue(t.amount), formatDate(t.date)]
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
   });
 }
 
-/* ------------------------------------------------------------- form utils */
+function renderTxResults() {
+  const host = document.getElementById('tx-results');
+  if (!host) return;
+  const list = filteredTransactions().sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+  const f = ui.filters;
+  const anyTx = S.transactions.some((t) => f.scope !== 'month' || t.month === ui.month);
 
-function setError(form, name, msg) {
-  const field = $(`[data-field="${name}"]`, form);
-  if (!field) return;
-  field.classList.toggle('has-error', !!msg);
-  const out = $('.err', field);
-  if (out) out.textContent = msg || '';
+  if (!list.length) {
+    host.innerHTML = `<div class="card empty section">
+      <div class="empty-art">${icon(anyTx ? 'search' : 'list')}</div>
+      <h3>${anyTx ? 'No matches' : 'No transactions yet'}</h3>
+      <p>${anyTx ? 'Try a different search or clear the filters.' : `Tap the + button to record your first transaction${f.scope === 'month' ? ` for ${esc(monthLabel(ui.month))}` : ''}.`}</p>
+      ${anyTx ? '<div class="empty-actions"><button class="btn btn-soft" data-action="clear-filters">Clear filters</button></div>' : '<div class="empty-actions"><button class="btn btn-accent" data-action="new-tx">' + icon('plus') + 'Add transaction</button></div>'}
+    </div>`;
+    return;
+  }
+
+  let inc = 0;
+  let out = 0;
+  let saved = 0;
+  for (const t of list) {
+    if (t.type === 'income') inc += t.amount;
+    else if (t.type === 'expense' || t.type === 'debt' || t.type === 'bill') out += t.amount;
+    else if (t.type === 'saving') saved += t.amount;
+    else if (t.type === 'withdrawal') saved -= t.amount;
+  }
+  const groups = new Map();
+  for (const t of list) {
+    if (!groups.has(t.date)) groups.set(t.date, []);
+    groups.get(t.date).push(t);
+  }
+  const thisYear = String(new Date().getFullYear());
+  host.innerHTML = `
+    <div class="tx-summary">
+      <div><span class="eyebrow">Income</span><b class="num amt-in">${esc(m(inc, { decimals: false }))}</b></div>
+      <div><span class="eyebrow">Paid out</span><b class="num">${esc(m(out, { decimals: false }))}</b></div>
+      <div><span class="eyebrow">Saved</span><b class="num amt-save">${esc(m(saved, { decimals: false }))}</b></div>
+    </div>
+    <div class="section-sub" style="margin:6px 4px 0" id="tx-count">${list.length} transaction${list.length === 1 ? '' : 's'}</div>
+    ${[...groups]
+      .map(
+        ([date, items]) => `
+      <div class="day">
+        <div class="day-head"><span>${esc(formatDate(date, { year: date.slice(0, 4) !== thisYear }))}</span></div>
+        <div class="tx-list">${items.map(txRow).join('')}</div>
+      </div>`,
+      )
+      .join('')}`;
 }
 
-const segmented = (name, options, value) =>
-  `<div class="seg" role="radiogroup">${options
-    .map(
-      ([v, label]) =>
-        `<label><input type="radio" name="${name}" value="${v}" ${v === value ? 'checked' : ''}><span>${label}</span></label>`,
-    )
-    .join('')}</div>`;
+function txRow(t) {
+  const w = walletById(t.walletId);
+  const to = t.toWalletId ? walletById(t.toWalletId) : null;
+  const type = TX_TYPES[t.type];
+  const title = t.note || (to ? `${w?.name} → ${to.name}` : w?.name) || type.label;
+  const walletText = to ? `${w?.name ?? '—'} → ${to.name}` : (w?.name ?? '—');
+  const cat = CATEGORY_INFO[type.category].label;
+  let cls = '';
+  let sign = '−';
+  if (t.type === 'income') { cls = 'amt-in'; sign = '+'; }
+  else if (t.type === 'saving') { cls = 'amt-save'; sign = ''; }
+  else if (t.type === 'withdrawal') { cls = 'amt-in'; sign = '+'; }
+  else if (t.type === 'transfer') sign = '';
+  return `
+    <button class="tx" data-action="edit-tx" data-id="${t.id}">
+      <span class="tx-icon bg-${TYPE_TONE[t.type]}">${icon(TYPE_ICON[t.type])}</span>
+      <span class="tx-main">
+        <span class="tx-title" style="display:block">${esc(title)}</span>
+        <span class="tx-meta" style="display:block" title="${esc(cat)}">${esc(t.note ? `${walletText} · ${type.label}` : type.label)}</span>
+      </span>
+      <span class="tx-amount num ${cls}">${sign}${esc(m(t.amount))}</span>
+    </button>`;
+}
 
-/* ------------------------------------------------------------ wallet form */
+/* ---------------- Data & Reports page ---------------- */
 
-function openWalletForm(wallet = null) {
-  const w = wallet || {
-    name: '',
-    budget: '',
-    budgetCurrency: 'SAR',
-    spendCurrency: 'JPY',
-    color: nextWalletColor(state.wallets),
-  };
-  const ccy = CURRENCIES.map((c) => [c, c]);
+let pendingChart = null;
+function renderDataPage() {
+  const s = monthSummary(ui.month, S.wallets, S.transactions);
+  const total = cumulativeSavings(S.transactions);
+  const mw = walletsForMonth(S.wallets, ui.month);
+  const mt = txForMonth(S.transactions, ui.month);
+  const canShare = !!(navigator.canShare && navigator.canShare({ files: [new File([''], 'x.pdf', { type: 'application/pdf' })] }));
+
+  const rows = [
+    ['Total income', s.income],
+    ['Actual expenses', s.expense],
+    ['Debt payments', s.debt],
+    ['Bills paid', s.bill],
+    [`Savings contributions${s.savingsOut ? ' (net)' : ''}`, s.netSavings],
+  ];
+  const report = `
+    <section class="section">
+      <div class="section-head"><h2 class="section-title">Monthly report</h2><span class="section-sub">${esc(monthLabel(ui.month))}</span></div>
+      <div class="card card-pad">
+        <div class="report-rows num">
+          ${rows.map(([l, v]) => `<div class="rrow"><span>${l}</span><b>${esc(m(v))}</b></div>`).join('')}
+          <div class="rrow total"><span>Actual remaining salary</span><b class="${s.actualRemaining < 0 ? 'amt-neg' : ''}" style="${s.actualRemaining < 0 ? 'color:var(--bad)' : ''}">${esc(m(s.actualRemaining))}</b></div>
+          <div class="rrow"><span>Expected end-of-month balance</span><b>${esc(m(s.expectedBalance))}</b></div>
+          <div class="rrow"><span>Total savings (all months)</span><b>${esc(m(total))}</b></div>
+        </div>
+        <div class="btn-row" style="margin-top:14px">
+          ${canShare ? `<button class="btn btn-accent" data-action="pdf" data-mode="share">${icon('share')}Share PDF</button>` : ''}
+          <button class="btn ${canShare ? 'btn-soft' : 'btn-accent'}" data-action="pdf" data-mode="download">${icon('download')}${canShare ? 'Download' : 'Download PDF'}</button>
+        </div>
+        <p class="hint">${mw.length} wallets and ${mt.length} transactions will be included.</p>
+      </div>
+    </section>`;
+
+  const usedRows = mw
+    .filter((w) => w.category !== 'income')
+    .map((w) => ({ w, used: walletStats(w, mt).used }))
+    .filter((x) => x.used > 0)
+    .sort((a, b) => b.used - a.used);
+  const top = usedRows.slice(0, 8);
+  const rest = usedRows.slice(8).reduce((a, x) => a + x.used, 0);
+  const barRows = top.map((x) => ({ label: x.w.name, value: x.used, color: catColor(x.w.category), note: CATEGORY_INFO[x.w.category].single }));
+  if (rest > 0) barRows.push({ label: 'Other wallets', value: rest, color: 'var(--muted)' });
+  const breakdown = `
+    <section class="section">
+      <div class="section-head"><h2 class="section-title">Where the money went</h2><span class="section-sub">${esc(monthLabel(ui.month, true))}</span></div>
+      <div class="card card-pad">
+        ${barRows.length ? breakdownBars(barRows, (v) => m(v, { decimals: false })) : `<p class="section-sub" style="margin:0">No spending, payments or savings recorded in ${esc(monthLabel(ui.month))}.</p>`}
+      </div>
+    </section>`;
+
+  pendingChart = trendChart(trend(S.wallets, S.transactions, ui.month, 6), (v) => m(v, { decimals: false }), mShort);
+  const trendHtml = `
+    <section class="section">
+      <div class="section-head"><h2 class="section-title">Last 6 months</h2><span class="section-sub">to ${esc(monthLabel(ui.month, true))}</span></div>
+      <div class="card card-pad">${pendingChart.html}</div>
+    </section>`;
+
+  const last = S.settings.lastBackupAt ? new Date(S.settings.lastBackupAt) : null;
+  const backup = `
+    <section class="section" id="backup">
+      <div class="section-head"><h2 class="section-title">Backup &amp; restore</h2></div>
+      <div class="card list-card">
+        <button class="list-item" data-action="export-json">
+          <span class="li-icon">${icon('download')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">Export backup</span><span class="li-sub" style="display:block">All months as a JSON file · last backup ${last ? daysAgo(last) : 'never'}</span></span>
+          <span class="li-end">${icon('chevron', 'icon-sm')}</span>
+        </button>
+        <label class="list-item" style="cursor:pointer">
+          <span class="li-icon">${icon('upload')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">Restore from backup</span><span class="li-sub" style="display:block">Import a JSON file you exported earlier</span></span>
+          <span class="li-end">${icon('chevron', 'icon-sm')}</span>
+          <input type="file" id="import-file" accept="application/json,.json" class="sr-only">
+        </label>
+      </div>
+      <p class="hint" style="margin:8px 6px 0">Your data is stored only on this device. Export a backup regularly and before changing phones; on the new phone, choose <b>Restore from backup</b>.</p>
+    </section>`;
+
+  const theme = S.settings.theme;
+  const settings = `
+    <section class="section">
+      <div class="section-head"><h2 class="section-title">Settings</h2></div>
+      <div class="card list-card">
+        <label class="list-item">
+          <span class="li-icon">${icon('coin')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">Currency</span><span class="li-sub" style="display:block">Display only, no conversion</span></span>
+          <select id="set-currency" aria-label="Currency">${CURRENCIES.map(([c, n]) => `<option value="${c}" ${c === S.settings.currency ? 'selected' : ''}>${c} (${esc(n)})</option>`).join('')}</select>
+        </label>
+        <div class="list-item">
+          <span class="li-icon">${icon('sun')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">Appearance</span></span>
+          <div class="segmented" role="group" aria-label="Theme">
+            ${['system', 'light', 'dark'].map((t) => `<button data-action="theme" data-theme="${t}" aria-pressed="${theme === t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}
+          </div>
+        </div>
+        <label class="list-item">
+          <span class="li-icon">${icon('gauge')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">Budget warning</span><span class="li-sub" style="display:block">Highlight a wallet when this much is used</span></span>
+          <select id="set-warn" aria-label="Budget warning threshold">${[70, 75, 80, 85, 90, 95, 100].map((v) => `<option value="${v}" ${v === S.settings.warnAt ? 'selected' : ''}>${v}%</option>`).join('')}</select>
+        </label>
+        <button class="list-item" data-action="explain">
+          <span class="li-icon">${icon('info')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">How the numbers work</span><span class="li-sub" style="display:block">Formulas for every KPI</span></span>
+          <span class="li-end">${icon('chevron', 'icon-sm')}</span>
+        </button>
+      </div>
+    </section>`;
+
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const install = standalone
+    ? ''
+    : `
+    <section class="section">
+      <div class="section-head"><h2 class="section-title">Install on iPhone</h2></div>
+      <div class="card card-pad">
+        <div class="callout info">${icon('phone')}<div>Use it like a real app: full screen, its own icon, and it works offline.</div></div>
+        <ol class="steps">
+          <li>Open this page in <b>Safari</b>.</li>
+          <li>Tap the <b>Share</b> button (square with an arrow).</li>
+          <li>Scroll and choose <b>Add to Home Screen</b>, then <b>Add</b>.</li>
+          <li>Open <b>Ledger</b> from your home screen.</li>
+        </ol>
+      </div>
+    </section>`;
+
+  const danger = `
+    <section class="section">
+      <div class="section-head"><h2 class="section-title">Danger zone</h2></div>
+      <div class="card list-card">
+        <button class="list-item" data-action="clear-all">
+          <span class="li-icon warn">${icon('trash')}</span>
+          <span class="li-main"><span class="li-title" style="display:block;color:var(--bad)">Clear all data</span><span class="li-sub" style="display:block">Delete every wallet and transaction in all months</span></span>
+        </button>
+      </div>
+      <p class="hint" style="margin:10px 6px 0" id="storage-status">${S.wallets.length} wallets · ${S.transactions.length} transactions · ${(() => { const n = monthsWithData(S.wallets, S.transactions).length; return `${n} month${n === 1 ? '' : 's'}`; })()} stored on this device</p>
+    </section>`;
+
+  return report + breakdown + trendHtml + backup + settings + install + danger;
+}
+
+function mountDataPage() {
+  pendingChart?.mount(view);
+  document.getElementById('set-currency')?.addEventListener('change', async (e) => {
+    await store.updateSettings({ currency: e.target.value });
+    toast(`Currency set to ${e.target.value}`);
+  });
+  document.getElementById('set-warn')?.addEventListener('change', async (e) => {
+    await store.updateSettings({ warnAt: Number(e.target.value) });
+    toast(`Warning at ${e.target.value}% of budget`);
+  });
+  document.getElementById('import-file')?.addEventListener('change', onImportFile);
+  navigator.storage?.persisted?.().then((p) => {
+    const el = document.getElementById('storage-status');
+    if (el && p) el.textContent += ' · persistent storage on';
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Sheets: wallet form, wallet detail, transaction form, month picker  */
+/* ------------------------------------------------------------------ */
+
+function walletFormSheet({ wallet = null, category = 'expense', month = ui.month, onSaved } = {}) {
+  const editing = !!wallet;
+  const hasTx = editing && store.walletTransactions(wallet.id).length > 0;
+  const cat = wallet?.category ?? category;
+  const mo = wallet?.month ?? month;
   openSheet({
-    title: wallet ? 'Edit wallet' : 'New wallet',
-    body: `<form class="form" novalidate>
-      <div class="field" data-field="name">
-        <label for="w-name">Name</label>
-        <input id="w-name" name="name" maxlength="40" placeholder="e.g. Food, Shopping, Transport" value="${esc(w.name)}" autocomplete="off" enterkeyhint="next">
-        <p class="err"></p>
-      </div>
-      <div class="field" data-field="budget">
-        <label for="w-budget">Budget</label>
-        <div class="input-affix"><input id="w-budget" name="budget" inputmode="decimal" placeholder="0" value="${w.budget}" autocomplete="off"><span class="affix" data-budget-ccy>${w.budgetCurrency}</span></div>
-        <p class="err"></p>
-        <p class="help" data-budget-preview></p>
-      </div>
-      <div class="field-row">
-        <div class="field"><label>Budget currency</label>${segmented('budgetCurrency', ccy, w.budgetCurrency)}</div>
-        <div class="field"><label>Spending currency</label>${segmented('spendCurrency', ccy, w.spendCurrency)}</div>
-      </div>
-      <div class="field"><label>Colour</label>
-        <div class="swatches">${WALLET_COLORS.map((c) => `<label class="swatch" style="--c:${c}"><input type="radio" name="color" value="${c}" ${c === w.color ? 'checked' : ''} aria-label="Colour ${c}"><span></span></label>`).join('')}</div>
-      </div>
-      <button class="btn btn-primary btn-block" type="submit">${wallet ? 'Save changes' : 'Create wallet'}</button>
-    </form>`,
-    onMount(el) {
-      const form = $('form', el);
-      const preview = () => {
-        const bc = form.budgetCurrency.value;
-        $('[data-budget-ccy]', form).textContent = bc;
-        const p = parseAmount(form.budget.value);
-        const o = otherCurrency(bc);
-        $('[data-budget-preview]', form).textContent = p.ok
-          ? `≈ ${money(convert(p.value, bc, o, state.settings.rate), o)} at 1 SAR = ${state.settings.rate} JPY`
-          : '';
+    title: editing ? 'Edit wallet' : 'New wallet',
+    body: `
+      <form id="wallet-form" novalidate>
+        <label class="field"><span class="field-label">Name</span>
+          <input class="input" name="name" maxlength="40" required value="${esc(wallet?.name ?? '')}" placeholder="e.g. Food, Salary, Internet" autocomplete="off" autocapitalize="words" enterkeyhint="next"></label>
+        <div class="field"><span class="field-label">Category</span>
+          <div class="pick-grid" role="radiogroup" aria-label="Category">
+            ${CATEGORIES.map(
+              (c) => `<label class="pick"><input type="radio" name="category" value="${c}" ${c === cat ? 'checked' : ''} ${hasTx && c !== cat ? 'disabled' : ''}><span><i class="bg-${c}"></i>${CATEGORY_INFO[c].label}</span></label>`,
+            ).join('')}
+          </div>
+          ${hasTx ? '<p class="hint">The category can’t change because this wallet has transactions.</p>' : ''}
+        </div>
+        <label class="field"><span class="field-label" id="budget-label">Monthly budget</span>
+          <div class="amount-field"><span class="cur">${esc(S.settings.currency)}</span>
+          <input class="input num" name="budget" inputmode="decimal" autocomplete="off" placeholder="0" value="${wallet ? esc(toInputValue(wallet.budget)) : ''}" enterkeyhint="done"></div>
+          <p class="hint">For ${esc(monthLabel(mo))} only. Other months keep their own budgets.</p>
+        </label>
+        <button type="submit" hidden></button>
+      </form>`,
+    footer: `<button type="button" class="btn btn-soft" data-close>Cancel</button><button type="submit" form="wallet-form" class="btn btn-primary">${editing ? 'Save changes' : 'Create wallet'}</button>`,
+    onMount(el, close) {
+      const form = el.querySelector('#wallet-form');
+      const label = el.querySelector('#budget-label');
+      const updLabel = () => {
+        const c = form.category.value;
+        label.textContent = c === 'income' ? 'Expected this month' : c === 'savings' ? 'Monthly savings goal' : 'Monthly budget';
       };
-      form.addEventListener('input', preview);
-      preview();
-      if (!wallet) setTimeout(() => form.name.focus(), 80);
-
-      form.addEventListener('submit', (ev) => {
-        ev.preventDefault();
-        const name = form.name.value.trim();
-        const amt = parseAmount(form.budget.value);
-        setError(form, 'name', name ? '' : 'Give the wallet a name');
-        const dup = state.wallets.some((x) => x.id !== wallet?.id && x.name.toLowerCase() === name.toLowerCase());
-        if (name && dup) setError(form, 'name', 'You already have a wallet with this name');
-        setError(form, 'budget', amt.ok ? '' : amt.error);
-        if (!name || dup || !amt.ok) {
-          $('.has-error input', form)?.focus();
-          return;
+      form.addEventListener('change', updLabel);
+      updLabel();
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const raw = form.budget.value.trim();
+        const budget = raw === '' ? 0 : parseAmount(raw);
+        if (Number.isNaN(budget)) return setFormError(form, 'Enter the budget as a number, e.g. 500 or 1,250.50');
+        const data = { name: form.name.value, category: form.category.value, budget, month: mo };
+        try {
+          const w = editing ? await store.updateWallet(wallet.id, data) : await store.addWallet(data);
+          close();
+          toast(editing ? 'Wallet updated' : `“${w.name}” created`);
+          onSaved?.(w);
+        } catch (err) {
+          handleError(err, form);
         }
-        const data = {
-          name,
-          budget: roundMoney(amt.value, form.budgetCurrency.value),
-          budgetCurrency: form.budgetCurrency.value,
-          spendCurrency: form.spendCurrency.value,
-          color: form.color.value,
-        };
-        commit((s) => {
-          if (wallet) Object.assign(walletById(wallet.id), data);
-          else s.wallets.push({ id: uid(), createdAt: Date.now(), ...data });
-        });
-        closeSheets(1);
-        toast(wallet ? 'Wallet updated' : `Wallet “${name}” created`);
       });
     },
   });
 }
 
-/* ---------------------------------------------------------- wallet detail */
-
-function openWalletDetail(id) {
-  const build = () => {
-    const w = walletById(id);
-    if (!w) return null;
-    const s = stats(w);
-    const exps = state.expenses.filter((e) => e.walletId === id);
-    const other = otherCurrency(w.budgetCurrency);
-    const remO = other === 'SAR' ? s.remainingSAR : s.remainingJPY;
-    return `<div class="detail status-${s.status}" style="--c:${w.color}">
-        <div class="detail-top">
-          <div><span class="lbl">Remaining</span><b class="big ${s.remainingBudget < 0 ? 'neg' : ''}">${money(s.remainingBudget, w.budgetCurrency)}</b><small>${money(remO, other)}</small></div>
-          <div class="ta-r"><span class="lbl">Used</span><b class="big">${pctText(s.pct)}</b><small>alert at ${state.settings.threshold}%</small></div>
-        </div>
-        ${bar(`d-${w.id}`, s.pct)}
-        <div class="detail-meta"><span>Spent ${money(s.spentSpend, w.spendCurrency)} · ${money(s.spentBudget, w.budgetCurrency)}</span><span>Budget ${money(w.budget, w.budgetCurrency)}</span></div>
-        ${s.over ? `<p class="badge badge-danger">${icon('alert')}Over budget by ${money(-s.remainingBudget, w.budgetCurrency)}</p>` : s.alert ? `<p class="badge badge-danger">${icon('alert')}You've used ${pctText(s.pct)} of this budget</p>` : ''}
-        <div class="btn-row three">
-          <button class="btn btn-primary" data-act="add">${icon('plus')}Expense</button>
-          <button class="btn btn-ghost" data-act="edit">${icon('edit')}Edit</button>
-          <button class="btn btn-ghost danger-text" data-act="delete">${icon('trash')}Delete</button>
-        </div>
-      </div>
-      <h3 class="sub-title">Expenses (${exps.length})</h3>
-      ${exps.length ? expenseGroups(exps) : '<p class="muted center pad">No expenses in this wallet yet.</p>'}`;
-  };
-  const bind = (sheet) => {
-    const el = sheet.el;
-    $('[data-act="add"]', el)?.addEventListener('click', () => openExpenseForm(null, id));
-    $('[data-act="edit"]', el)?.addEventListener('click', () => openWalletForm(walletById(id)));
-    $('[data-act="delete"]', el)?.addEventListener('click', () => deleteWallet(id));
-    $$('[data-edit-expense]', el).forEach((b) =>
-      b.addEventListener('click', () => openExpenseForm(state.expenses.find((e) => e.id === b.dataset.editExpense))),
-    );
-    animateBars(el);
-  };
+function walletDetailSheet(id) {
   const w = walletById(id);
+  if (!w) return;
+  const mt = txForMonth(S.transactions, w.month);
+  const st = walletStats(w, mt, warnAt());
+  const info = CATEGORY_INFO[w.category];
+  const txs = store.walletTransactions(id).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+  const width = Number.isFinite(st.ratio) ? Math.min(100, st.ratio * 100) : st.used > 0 ? 100 : 0;
+  const remainingLabel = st.outflow ? (st.remaining < 0 ? 'Over by' : 'Remaining') : info.leftLabel === 'to come' ? 'Still to come' : 'To goal';
   openSheet({
     title: w.name,
-    className: 'sheet-tall',
-    body: build(),
-    onMount: (_el, sheet) => bind(sheet),
-    refresh(sheet) {
-      const html = build();
-      if (html == null) return; // wallet deleted; closing is handled by the delete flow
-      $('.sheet-head h2', sheet.el).textContent = walletById(id).name;
-      $('.sheet-body', sheet.el).innerHTML = html;
-      bind(sheet);
+    body: `
+      <div class="section-sub">${info.label} wallet · ${esc(monthLabel(w.month))}</div>
+      <div class="big-bar"><span style="width:${width}%;background:${st.state === 'over' ? 'var(--bad)' : catColor(w.category)}"></span></div>
+      <div class="section-sub num" style="text-align:right">${st.pct == null ? 'No budget set' : `${st.pct}% ${st.outflow ? 'used' : info.usedLabel.toLowerCase()}`}</div>
+      <div class="detail-stats num" style="margin-top:12px">
+        <div><span class="eyebrow">${w.category === 'income' ? 'Expected' : w.category === 'savings' ? 'Goal' : 'Budget'}</span><b>${esc(m(st.budget))}</b></div>
+        <div><span class="eyebrow">${info.usedLabel}</span><b>${esc(m(st.used))}</b></div>
+        <div><span class="eyebrow">${remainingLabel}</span><b class="${st.outflow && st.remaining < 0 ? 'neg' : ''}">${esc(m(st.outflow ? Math.abs(st.remaining) : Math.max(0, st.remaining)))}</b></div>
+      </div>
+      ${st.state === 'over' ? `<div class="callout" style="margin-top:12px">${icon('alert')}<div>This wallet is <b>${esc(m(-st.remaining))}</b> over its budget.</div></div>` : ''}
+      <div class="section-head" style="margin-top:20px"><h3 class="section-title" style="font-size:17px">Transactions</h3><span class="section-sub">${txs.length}</span></div>
+      ${txs.length ? `<div class="tx-list">${txs.map(txRow).join('')}</div>` : '<p class="section-sub">No transactions in this wallet yet.</p>'}
+      <div class="btn-row" style="margin-top:16px">
+        <button class="btn btn-soft" data-act="edit">${icon('edit')}Edit</button>
+        <button class="btn btn-danger-soft" data-act="delete">${icon('trash')}Delete</button>
+      </div>`,
+    footer: `<button class="btn btn-accent" data-act="add">${icon('plus')}Add transaction</button>`,
+    onMount(el, close) {
+      el.addEventListener('click', async (e) => {
+        const a = e.target.closest('[data-act]');
+        const txb = e.target.closest('[data-action="edit-tx"]');
+        if (txb) { e.stopPropagation(); close(); return txFormSheet({ tx: S.transactions.find((t) => t.id === txb.dataset.id) }); }
+        if (!a) return;
+        if (a.dataset.act === 'edit') { close(); walletFormSheet({ wallet: w }); }
+        if (a.dataset.act === 'add') { close(); txFormSheet({ preset: { walletId: w.id, type: defaultTypeFor(w.category), date: defaultDateFor(w.month) } }); }
+        if (a.dataset.act === 'delete') {
+          const n = txs.length;
+          const ok = await confirmDialog({
+            title: `Delete “${w.name}”?`,
+            message: n
+              ? `This wallet has <b>${n} transaction${n === 1 ? '' : 's'}</b> in ${esc(monthLabel(w.month))}. They will be deleted too and all totals recalculated. Other months are not affected.`
+              : `The wallet will be removed from ${esc(monthLabel(w.month))}. Other months are not affected.`,
+            confirmText: 'Delete wallet',
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            await store.deleteWallet(w.id);
+            close();
+            toast('Wallet deleted');
+          } catch (err) {
+            handleError(err);
+          }
+        }
+      });
     },
   });
 }
 
-async function deleteWallet(id) {
-  const w = walletById(id);
-  const n = state.expenses.filter((e) => e.walletId === id).length;
-  const ok = await confirmSheet({
-    title: 'Delete wallet?',
-    message: `“<b>${esc(w.name)}</b>” ${n ? `and its <b>${n} expense${n > 1 ? 's' : ''}</b> ` : ''}will be permanently deleted. This can’t be undone.`,
-    confirmLabel: 'Delete wallet',
-  });
-  if (!ok) return;
-  commit((s) => {
-    s.wallets = s.wallets.filter((x) => x.id !== id);
-    s.expenses = s.expenses.filter((e) => e.walletId !== id);
-    if (s.ui.filterWalletId === id) s.ui.filterWalletId = null;
-    if (s.ui.lastWalletId === id) s.ui.lastWalletId = null;
-  });
-  closeSheets(sheets.length); // the wallet detail (and anything under it)
-  toast('Wallet deleted');
-}
+const defaultTypeFor = (cat) => ({ expense: 'expense', debt: 'debt', bill: 'bill', income: 'income', savings: 'saving' })[cat];
 
-/* ----------------------------------------------------------- expense form */
-
-function openExpenseForm(expense = null, presetWalletId = null) {
-  if (!state.wallets.length) {
-    toast('Create a wallet first');
-    openWalletForm();
-    return;
-  }
-  const initialWallet =
-    expense?.walletId ||
-    presetWalletId ||
-    (walletById(state.ui.filterWalletId) && state.ui.filterWalletId) ||
-    (walletById(state.ui.lastWalletId) && state.ui.lastWalletId) ||
-    state.wallets[0].id;
-  let currency = expense?.currency || walletById(initialWallet).spendCurrency;
-
+function txFormSheet({ tx = null, preset = {} } = {}) {
+  const editing = !!tx;
+  const st = {
+    type: tx?.type ?? preset.type ?? 'expense',
+    date: tx?.date ?? preset.date ?? defaultDateFor(ui.month),
+    walletId: tx?.walletId ?? preset.walletId ?? null,
+    toWalletId: tx?.toWalletId ?? null,
+  };
+  const TYPE_COLOR = { expense: 'expense', income: 'income', debt: 'debt', bill: 'bill', saving: 'savings', withdrawal: 'savings', transfer: 'savings' };
   openSheet({
-    title: expense ? 'Edit expense' : 'Add expense',
-    body: `<form class="form" novalidate>
-      <div class="field" data-field="amount">
-        <label for="e-amount">Amount</label>
-        <div class="input-affix big-input"><input id="e-amount" name="amount" inputmode="decimal" placeholder="0" value="${expense ? expense.amount : ''}" autocomplete="off" enterkeyhint="done"><span class="affix" data-ccy>${currency}</span></div>
-        <p class="err"></p>
-        <p class="help" data-preview></p>
-      </div>
-      <div class="field" data-field="wallet">
-        <label>From wallet</label>
-        <div class="chips wrap">${state.wallets
-          .map(
-            (w) =>
-              `<label class="chip pick" style="--c:${w.color}"><input type="radio" name="wallet" value="${w.id}" ${w.id === initialWallet ? 'checked' : ''}><i class="dot"></i>${esc(w.name)}</label>`,
-          )
-          .join('')}</div>
-        <p class="err"></p>
-      </div>
-      <div class="field-row">
-        <div class="field" data-field="date"><label for="e-date">Date</label><input id="e-date" type="date" name="date" value="${expense?.date || todayISO()}" required><p class="err"></p></div>
-      </div>
-      <div class="field"><label for="e-note">Note <span class="muted">(optional)</span></label><input id="e-note" name="note" maxlength="120" placeholder="e.g. Ramen in Shinjuku" value="${esc(expense?.note || '')}" autocomplete="off"></div>
-      <button class="btn btn-primary btn-block" type="submit">${expense ? 'Save changes' : 'Add expense'}</button>
-      ${expense ? `<button class="btn btn-ghost btn-block danger-text" type="button" data-delete>${icon('trash')}Delete expense</button>` : ''}
-    </form>`,
-    onMount(el) {
-      const form = $('form', el);
-      const preview = () => {
-        const w = walletById(form.wallet.value);
-        $('[data-ccy]', form).textContent = currency;
-        const p = parseAmount(form.amount.value);
-        const out = $('[data-preview]', form);
-        if (!w) return (out.textContent = '');
-        // Show the wallet balance before/after this expense.
-        const s = stats(w);
-        const own = expense && expense.walletId === w.id ? convert(expense.amount, expense.currency, w.budgetCurrency, state.settings.rate) : 0;
-        const before = s.remainingBudget + own;
-        const cost = p.ok ? convert(p.value, currency, w.budgetCurrency, state.settings.rate) : 0;
-        const after = before - cost;
-        out.innerHTML = p.ok
-          ? `≈ <b>${money(cost, w.budgetCurrency)}</b> · ${esc(w.name)} left after: <b class="${after < 0 ? 'danger-text' : ''}">${money(after, w.budgetCurrency)}</b>`
-          : `${esc(w.name)} has ${money(before, w.budgetCurrency)} left`;
+    title: editing ? 'Edit transaction' : 'New transaction',
+    body: `
+      <form id="tx-form" novalidate>
+        <div class="field"><span class="field-label">Type</span>
+          <div class="type-grid" role="radiogroup" aria-label="Transaction type">
+            ${TX_TYPE_KEYS.map(
+              (k) => `<label class="type-opt" style="--tc:${catColor(TYPE_COLOR[k])}"><input type="radio" name="type" value="${k}" ${k === st.type ? 'checked' : ''}><span>${icon(TYPE_ICON[k])}${esc(TX_TYPES[k].short)}</span></label>`,
+            ).join('')}
+          </div>
+          <p class="hint" id="type-hint"></p>
+        </div>
+        <label class="field"><span class="field-label">Amount</span>
+          <div class="amount-field"><span class="cur">${esc(S.settings.currency)}</span>
+          <input class="input num" name="amount" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${tx ? esc(toInputValue(tx.amount)) : ''}" required></div>
+        </label>
+        <div class="field" id="wallet-area"></div>
+        <label class="field"><span class="field-label">Date</span>
+          <input class="input" type="date" name="date" value="${esc(st.date)}" required></label>
+        <label class="field"><span class="field-label">Description <span style="text-transform:none;letter-spacing:0;font-weight:400">(optional)</span></span>
+          <input class="input" name="note" maxlength="140" value="${esc(tx?.note ?? '')}" placeholder="e.g. Groceries at Panda" autocomplete="off" enterkeyhint="done"></label>
+        <button type="submit" hidden></button>
+      </form>`,
+    footer: editing
+      ? `<button type="button" class="btn btn-danger-soft" data-act="delete" style="flex:0 0 auto;width:52px;padding:0" aria-label="Delete transaction">${icon('trash')}</button><button type="submit" form="tx-form" class="btn btn-primary">Save changes</button>`
+      : `<button type="button" class="btn btn-soft" data-close>Cancel</button><button type="submit" form="tx-form" class="btn btn-primary">Add transaction</button>`,
+    onMount(el, close) {
+      const form = el.querySelector('#tx-form');
+      const area = el.querySelector('#wallet-area');
+      const hint = el.querySelector('#type-hint');
+
+      const HINTS = {
+        expense: 'Money spent from an expense wallet.',
+        income: 'Money received into an income wallet.',
+        debt: 'A payment toward a debt such as a card or loan.',
+        bill: 'A paid bill like internet or electricity.',
+        saving: 'Money set aside. Adds to your total savings.',
+        withdrawal: () => `Money taken out of savings to spend. Available: ${m(cumulativeSavings(S.transactions.filter((t) => t.id !== tx?.id)))}.`,
+        transfer: 'Move money between two savings wallets. Not counted as new savings.',
       };
+
+      const renderWallets = () => {
+        const mo = isISODate(st.date) ? monthOf(st.date) : ui.month;
+        const cat = TX_TYPES[st.type].category;
+        const list = walletsForMonth(S.wallets, mo).filter((w) => w.category === cat).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        if (!list.some((w) => w.id === st.walletId)) st.walletId = list.length === 1 && st.type !== 'transfer' ? list[0].id : null;
+        if (!list.some((w) => w.id === st.toWalletId)) st.toWalletId = null;
+        const h = HINTS[st.type];
+        hint.textContent = typeof h === 'function' ? h() : h;
+        if (!list.length) {
+          area.innerHTML = `<span class="field-label">Wallet</span><div class="no-wallets">There are no ${CATEGORY_INFO[cat].label.toLowerCase()} wallets in ${esc(monthLabel(mo))} yet.
+            <button type="button" class="btn btn-soft btn-sm btn-block" data-act="new-wallet">${icon('plus', 'icon-sm')}Create a ${CATEGORY_INFO[cat].single.toLowerCase()} wallet</button></div>`;
+          return;
+        }
+        const picks = (name, selected, exclude) =>
+          `<div class="pick-grid" role="radiogroup">${list
+            .map((w) => {
+              const s = walletStats(w, txForMonth(S.transactions, mo));
+              const extra = cat === 'income' || cat === 'savings' ? '' : ` <small class="num">${esc(mShort(s.remaining))}</small>`;
+              return `<label class="pick"><input type="radio" name="${name}" value="${w.id}" ${w.id === selected ? 'checked' : ''} ${w.id === exclude ? 'disabled' : ''}><span><i class="bg-${cat}"></i>${esc(w.name)}${extra}</span></label>`;
+            })
+            .join('')}</div>`;
+        if (st.type === 'transfer') {
+          area.innerHTML = `<span class="field-label">From wallet</span>${picks('walletId', st.walletId)}
+            <span class="field-label" style="margin-top:14px">To wallet</span>${picks('toWalletId', st.toWalletId, st.walletId)}
+            ${list.length < 2 ? `<p class="hint">You need two savings wallets in ${esc(monthLabel(mo))} to transfer. <button type="button" class="btn btn-ghost btn-sm" data-act="new-wallet">${icon('plus', 'icon-sm')}New wallet</button></p>` : ''}`;
+        } else {
+          area.innerHTML = `<span class="field-label">Wallet${mo !== ui.month ? ` · ${esc(monthLabel(mo))}` : ''}</span>${picks('walletId', st.walletId)}`;
+        }
+      };
+      renderWallets();
+
       form.addEventListener('change', (e) => {
-        if (e.target.name === 'wallet') currency = walletById(form.wallet.value).spendCurrency;
-        preview();
+        const t = e.target;
+        if (t.name === 'type') { st.type = t.value; renderWallets(); }
+        else if (t.name === 'walletId') { st.walletId = t.value; if (st.type === 'transfer') { if (st.toWalletId === st.walletId) st.toWalletId = null; renderWallets(); } }
+        else if (t.name === 'toWalletId') st.toWalletId = t.value;
+        else if (t.name === 'date') {
+          const before = st.walletId ? walletById(st.walletId) : null;
+          st.date = t.value;
+          if (before && isISODate(st.date) && before.month !== monthOf(st.date)) {
+            // keep the same wallet by name in the new month, if it exists
+            const same = S.wallets.find((w) => w.month === monthOf(st.date) && w.category === before.category && w.name.toLowerCase() === before.name.toLowerCase());
+            st.walletId = same?.id ?? null;
+          }
+          renderWallets();
+        }
       });
-      form.addEventListener('input', preview);
-      preview();
-      if (!expense) setTimeout(() => form.amount.focus(), 80);
+      form.date.addEventListener('input', () => form.dispatchEvent(new Event('change')));
 
-      form.addEventListener('submit', (ev) => {
-        ev.preventDefault();
-        const amt = parseAmount(form.amount.value);
-        const walletId = form.wallet.value;
-        const date = form.date.value;
-        setError(form, 'amount', amt.ok ? '' : amt.error);
-        setError(form, 'wallet', walletById(walletId) ? '' : 'Choose a wallet');
-        setError(form, 'date', isValidISODate(date) ? '' : 'Pick a valid date');
-        if (!amt.ok || !walletById(walletId) || !isValidISODate(date)) return;
-        const data = { walletId, amount: roundMoney(amt.value, currency), currency, date, note: form.note.value.trim() };
-        commit((s) => {
-          if (expense) Object.assign(s.expenses.find((e) => e.id === expense.id), data);
-          else s.expenses.push({ id: uid(), createdAt: Date.now(), ...data });
-          s.ui.lastWalletId = walletId;
-        });
-        closeSheets(1);
-        const w = walletById(walletId);
-        const st = stats(w);
-        toast(
-          `${expense ? 'Updated' : 'Added'} ${money(data.amount, currency)} · ${w.name}: ${money(st.remainingBudget, w.budgetCurrency)} left`,
-          st.alert ? 'error' : '',
-        );
+      el.addEventListener('click', async (e) => {
+        const a = e.target.closest('[data-act]');
+        if (!a) return;
+        if (a.dataset.act === 'new-wallet') {
+          const mo = isISODate(st.date) ? monthOf(st.date) : ui.month;
+          walletFormSheet({
+            category: TX_TYPES[st.type].category,
+            month: mo,
+            onSaved: (w) => {
+              if (st.type === 'transfer' && st.walletId) st.toWalletId = w.id;
+              else st.walletId = w.id;
+              renderWallets();
+            },
+          });
+        }
+        if (a.dataset.act === 'delete') {
+          const ok = await confirmDialog({
+            title: 'Delete transaction?',
+            message: `${esc(TX_TYPES[tx.type].label)} of <b>${esc(m(tx.amount))}</b> on ${esc(formatDate(tx.date))}. Wallet balances and totals will be recalculated.`,
+            confirmText: 'Delete',
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            const copy = { ...tx };
+            await store.deleteTransaction(tx.id);
+            close();
+            toast('Transaction deleted', {
+              action: 'Undo',
+              onAction: () => store.addTransaction(copy).then(() => toast('Transaction restored')).catch((err) => handleError(err)),
+            });
+          } catch (err) {
+            handleError(err);
+          }
+        }
       });
 
-      $('[data-delete]', form)?.addEventListener('click', async () => {
-        const ok = await confirmSheet({
-          title: 'Delete expense?',
-          message: `${money(expense.amount, expense.currency)} will be refunded to “${esc(walletById(expense.walletId).name)}”.`,
-          confirmLabel: 'Delete',
-        });
-        if (!ok) return;
-        commit((s) => (s.expenses = s.expenses.filter((e) => e.id !== expense.id)));
-        closeSheets(1); // the expense form (confirm already closed)
-        toast('Expense deleted');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const amount = parseAmount(form.amount.value);
+        if (Number.isNaN(amount) || amount <= 0) return setFormError(form, 'Enter an amount greater than zero, e.g. 50 or 1,250.50');
+        if (!isISODate(form.date.value)) return setFormError(form, 'Choose a valid date.');
+        const data = {
+          type: st.type,
+          amount,
+          date: form.date.value,
+          walletId: st.walletId,
+          toWalletId: st.type === 'transfer' ? st.toWalletId : null,
+          note: form.note.value,
+        };
+        try {
+          const saved = editing ? await store.updateTransaction(tx.id, data) : await store.addTransaction(data);
+          close();
+          const w = walletById(saved.walletId);
+          toast(editing ? 'Transaction updated' : `${TX_TYPES[saved.type].short === 'Save' ? 'Saved' : TX_TYPES[saved.type].label} of ${m(saved.amount)} recorded${w ? ` · ${w.name}` : ''}`);
+          if (saved.month !== ui.month && ui.filters.scope === 'month') {
+            toast(`It was added to ${monthLabel(saved.month)}`, { type: 'info', action: 'View', onAction: () => setMonth(saved.month) });
+          }
+        } catch (err) {
+          handleError(err, form);
+        }
       });
     },
   });
 }
 
-/* ---------------------------------------------------------------- settings */
-
-function openSettings() {
-  const st = state.settings;
+function monthPickerSheet() {
+  let year = Number(ui.month.slice(0, 4));
+  const withData = new Set(monthsWithData(S.wallets, S.transactions));
+  const cur = currentMonthKey();
+  const grid = () =>
+    MONTH_SHORT.map((label, i) => {
+      const key = `${year}-${String(i + 1).padStart(2, '0')}`;
+      return `<button class="month-cell ${key === ui.month ? 'selected' : ''} ${key === cur ? 'current' : ''}" data-month="${key}" aria-label="${monthLabel(key)}${withData.has(key) ? ', has data' : ''}">${label}${withData.has(key) ? '<span class="has"></span>' : ''}</button>`;
+    }).join('');
   openSheet({
-    title: 'Settings',
-    className: 'sheet-tall',
-    body: `<form class="form" novalidate>
-      <div class="field" data-field="rate">
-        <label for="s-rate">Exchange rate</label>
-        <div class="input-affix pre"><span class="affix">1 SAR =</span><input id="s-rate" name="rate" inputmode="decimal" value="${st.rate}" autocomplete="off"><span class="affix">JPY</span></div>
-        <p class="err"></p>
-        <p class="help" data-rate-help></p>
-      </div>
-      <div class="field">
-        <label for="s-thr">Red alert at <b data-thr>${st.threshold}%</b> of budget</label>
-        <input id="s-thr" type="range" name="threshold" min="50" max="100" step="5" value="${st.threshold}">
-      </div>
-      <div class="field-row" data-field="trip">
-        <div class="field"><label for="s-start">Trip start</label><input id="s-start" type="date" name="tripStart" value="${st.tripStart}"></div>
-        <div class="field"><label for="s-end">Trip end</label><input id="s-end" type="date" name="tripEnd" value="${st.tripEnd}"></div>
-        <p class="err span-2"></p>
-      </div>
-      <div class="field"><label>Theme</label>${segmented('theme', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], st.theme)}</div>
-    </form>
-    <h3 class="sub-title">Backup</h3>
-    <div class="card list">
-      <button class="row" data-act="export">${icon('download')}<span class="row-main"><b>Export data</b><small>Save a JSON backup file</small></span></button>
-      <label class="row" for="import-file">${icon('upload')}<span class="row-main"><b>Import data</b><small>Restore from a JSON backup</small></span></label>
-      <input id="import-file" type="file" accept="application/json,.json" hidden>
-      <button class="row danger-text" data-act="reset">${icon('reset')}<span class="row-main"><b>Reset all data</b><small>Delete every wallet, expense and setting</small></span></button>
-    </div>
-    <p class="muted tiny center pad">Your data is stored only on this device and saved automatically.</p>`,
-    onMount(el) {
-      const form = $('form', el);
-      const rateHelp = () => {
-        const r = parseAmount(form.rate.value);
-        $('[data-rate-help]', form).textContent = r.ok ? `1,000 JPY ≈ ${money(1000 / r.value, 'SAR')} · 100 SAR = ${money(100 * r.value, 'JPY')}` : '';
-      };
-      rateHelp();
-
-      form.rate.addEventListener('input', () => {
-        const r = parseAmount(form.rate.value);
-        setError(form, 'rate', r.ok ? '' : r.error);
-        rateHelp();
-        if (r.ok) commit((s) => (s.settings.rate = r.value));
-      });
-      form.threshold.addEventListener('input', () => {
-        $('[data-thr]', form).textContent = `${form.threshold.value}%`;
-        commit((s) => (s.settings.threshold = Number(form.threshold.value)));
-      });
-      const tripChange = () => {
-        const a = form.tripStart.value;
-        const b = form.tripEnd.value;
-        const bad = a && b && b < a;
-        setError(form, 'trip', bad ? 'Trip end must be on or after the start date' : '');
-        if (!bad) commit((s) => Object.assign(s.settings, { tripStart: a, tripEnd: b }));
-      };
-      form.tripStart.addEventListener('change', tripChange);
-      form.tripEnd.addEventListener('change', tripChange);
-      $$('input[name="theme"]', form).forEach((r) =>
-        r.addEventListener('change', () => {
-          commit((s) => (s.settings.theme = r.value));
-          applyTheme(true);
-        }),
-      );
-      form.addEventListener('submit', (e) => e.preventDefault());
-
-      $('[data-act="export"]', el).addEventListener('click', exportData);
-      $('#import-file', el).addEventListener('change', (e) => importData(e.target));
-      $('[data-act="reset"]', el).addEventListener('click', async () => {
-        const ok = await confirmSheet({
-          title: 'Reset all data?',
-          message: 'All wallets, expenses and settings will be deleted from this device. Consider exporting a backup first.',
-          confirmLabel: 'Reset everything',
-        });
-        if (!ok) return;
-        commit((s) => Object.assign(s, defaultState()));
-        applyTheme(true);
-        closeSheets(sheets.length);
-        toast('All data has been reset');
+    title: 'Choose month',
+    body: `<div class="year-row"><button class="icon-btn" data-y="-1" aria-label="Previous year">${icon('chevronL')}</button><b id="py">${year}</b><button class="icon-btn" data-y="1" aria-label="Next year">${icon('chevron')}</button></div>
+      <div class="month-grid" id="mg">${grid()}</div>
+      <p class="hint" style="text-align:center;margin-top:12px">Months with a dot have saved budgets or transactions.</p>`,
+    footer: `<button class="btn btn-soft" data-today>${icon('calendar')}This month</button>`,
+    onMount(el, close) {
+      el.addEventListener('click', (e) => {
+        const y = e.target.closest('[data-y]');
+        if (y) {
+          year += Number(y.dataset.y);
+          el.querySelector('#py').textContent = year;
+          el.querySelector('#mg').innerHTML = grid();
+        }
+        const mc = e.target.closest('[data-month]');
+        if (mc) { setMonth(mc.dataset.month); close(); }
+        if (e.target.closest('[data-today]')) { setMonth(cur); close(); }
       });
     },
   });
 }
 
-function exportData() {
-  try {
-    const blob = new Blob([JSON.stringify(exportPayload(state), null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `budget-backup-${todayISO()}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    toast('Backup exported');
-  } catch (err) {
-    toast('Export failed', 'error');
-  }
+function explainSheet() {
+  openSheet({
+    title: 'How the numbers work',
+    body: `
+      <div class="report-rows" style="font-size:14px">
+        <div class="rrow" style="display:block"><b>Actual remaining salary</b><br><span>Income − expenses − debt payments − bills paid − savings contributions (net of withdrawals). Only real, recorded transactions count.</span></div>
+        <div class="rrow" style="display:block"><b>Expected end-of-month balance</b><br><span>Expected income − planned expenses − planned debt − planned bills − planned savings. It uses your budgets, not your spending. For each income wallet the larger of its expected amount and what was actually received is used.</span></div>
+        <div class="rrow" style="display:block"><b>Total income / Total spent</b><br><span>Income and expense transactions recorded in the selected month.</span></div>
+        <div class="rrow" style="display:block"><b>Total savings · all months</b><br><span>Every savings contribution minus every withdrawal, across all months, whatever month you are viewing. Transfers between savings wallets don’t count as new savings.</span></div>
+        <div class="rrow" style="display:block"><b>Monthly independence</b><br><span>Each month has its own wallets and budgets. A new month starts empty: past savings are never moved into it, and changing one month never changes another.</span></div>
+        <div class="rrow" style="display:block"><b>Wallet balance</b><br><span>Remaining = budget − actual. It can go negative when you overspend; the card turns red.</span></div>
+      </div>`,
+  });
 }
 
-async function importData(input) {
-  const file = input.files?.[0];
-  input.value = '';
+/* ------------------------------------------------------------------ */
+/* Backup                                                              */
+/* ------------------------------------------------------------------ */
+
+async function exportJSON() {
+  const data = store.exportBackup();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const stamp = new Date().toISOString().slice(0, 10);
+  const r = await saveFile(blob, `ledger-backup-${stamp}.json`, { title: 'Ledger backup' });
+  if (r === 'cancelled') return;
+  await store.updateSettings({ lastBackupAt: new Date().toISOString() });
+  toast(r === 'shared' ? 'Backup ready. Save it to Files or iCloud Drive' : 'Backup downloaded');
+}
+
+async function onImportFile(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
   if (!file) return;
-  let next;
+  let parsed;
   try {
-    next = normalizeState(JSON.parse(await file.text()));
+    const text = await file.text();
+    let obj;
+    try { obj = JSON.parse(text); } catch { throw new ValidationError('This file isn’t valid JSON. Choose a backup exported from this app.'); }
+    parsed = parseBackup(obj);
   } catch (err) {
-    toast(err instanceof SyntaxError ? 'That file is not valid JSON' : err.message, 'error');
-    return;
+    return handleError(err);
   }
-  const ok = await confirmSheet({
-    title: 'Import backup?',
-    message: `This replaces your current data with <b>${next.wallets.length} wallet${next.wallets.length === 1 ? '' : 's'}</b> and <b>${next.expenses.length} expense${next.expenses.length === 1 ? '' : 's'}</b> from the file.`,
-    confirmLabel: 'Replace my data',
-    danger: false,
+  const months = monthsWithData(parsed.wallets, parsed.transactions);
+  const ok = await confirmDialog({
+    title: 'Restore this backup?',
+    message: `The backup contains <b>${parsed.wallets.length} wallets</b> and <b>${parsed.transactions.length} transactions</b> across ${months.length} month${months.length === 1 ? '' : 's'}${
+      parsed.skipped ? ` (${parsed.skipped} invalid record${parsed.skipped === 1 ? '' : 's'} will be skipped)` : ''
+    }.<br><br>It will <b>replace all current data</b> on this device (${S.wallets.length} wallets, ${S.transactions.length} transactions).`,
+    confirmText: 'Replace & restore',
+    danger: true,
   });
   if (!ok) return;
-  commit((s) => Object.assign(s, next, { ui: { ...next.ui, tab: s.ui.tab } }));
-  applyTheme(true);
-  closeSheets(sheets.length);
-  toast('Backup imported');
-}
-
-/* =================================================================== toast */
-
-function toast(msg, kind = '') {
-  const el = $('#toast');
-  el.textContent = msg;
-  el.className = `toast show ${kind}`;
-  clearTimeout(toast.t);
-  toast.t = setTimeout(() => (el.className = 'toast'), 2800);
-}
-
-/* ================================================================== events */
-
-document.addEventListener('click', (e) => {
-  const t = e.target.closest('.tab[data-tab],[data-open-wallet],[data-edit-expense],[data-filter],[data-action]');
-  if (!t || t.closest('.sheet')) {
-    // Clicks inside sheets are handled by the sheet's own listeners,
-    // except generic actions (e.g. the "Settings" link) handled below.
-    if (!t?.dataset.action) return;
+  try {
+    await store.restoreBackup(parsed);
+    applyTheme();
+    toast(`Restored ${parsed.transactions.length} transactions`);
+  } catch (err) {
+    handleError(err);
   }
-  if (t.dataset.tab) {
-    commit((s) => (s.ui.tab = t.dataset.tab));
-    window.scrollTo({ top: 0 });
-  } else if (t.dataset.openWallet) openWalletDetail(t.dataset.openWallet);
-  else if (t.dataset.editExpense) openExpenseForm(state.expenses.find((x) => x.id === t.dataset.editExpense));
-  else if (t.dataset.filter !== undefined) commit((s) => (s.ui.filterWalletId = t.dataset.filter || null));
-  else if (t.dataset.action === 'new-wallet') openWalletForm();
-  else if (t.dataset.action === 'new-expense') openExpenseForm();
-  else if (t.dataset.action === 'settings') openSettings();
+}
+
+async function clearAllData() {
+  const ok = await confirmDialog({
+    title: 'Clear all data?',
+    message: `This permanently deletes <b>all ${S.wallets.length} wallets and ${S.transactions.length} transactions</b> in every month. This can’t be undone. Export a backup first if you might need it.`,
+    confirmText: 'Delete everything',
+    danger: true,
+    requireText: 'DELETE',
+  });
+  if (!ok) return;
+  await store.clearAll();
+  toast('All data cleared');
+}
+
+/* ------------------------------------------------------------------ */
+/* PDF                                                                 */
+/* ------------------------------------------------------------------ */
+
+async function exportPDF(btn, mode) {
+  const label = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner" style="width:18px;height:18px;border-width:2px"></span>Preparing…';
+  try {
+    const { buildMonthlyReport, reportFilename } = await import('./pdf.js');
+    const blob = await buildMonthlyReport({ month: ui.month, wallets: S.wallets, transactions: S.transactions, settings: S.settings });
+    const r = await saveFile(blob, reportFilename(ui.month), { preferShare: mode === 'share', title: `Budget report ${monthLabel(ui.month)}` });
+    if (r !== 'cancelled') toast(r === 'shared' ? 'Report shared' : 'PDF report downloaded');
+  } catch (err) {
+    console.error(err);
+    toast(err.message || 'Could not create the PDF', { type: 'error' });
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = label;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Events                                                              */
+/* ------------------------------------------------------------------ */
+
+function handleError(err, form) {
+  if (!(err instanceof ValidationError)) console.error(err);
+  const msg = err instanceof ValidationError ? err.message : `Something went wrong: ${err?.message || err}`;
+  if (form && form.isConnected) setFormError(form, msg);
+  else toast(msg, { type: 'error', duration: 4500 });
+}
+
+function setMonth(key) {
+  if (key === ui.month) return;
+  ui.month = key;
+  render({ keepScroll: false });
+  window.scrollTo({ top: 0 });
+}
+
+function go(page) {
+  if (!PAGES[page]) page = 'dashboard';
+  if (location.hash !== `#${page}`) history.replaceState(null, '', `#${page}`);
+  if (ui.page === page) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  ui.page = page;
+  render({ keepScroll: false });
+}
+
+document.addEventListener('click', async (e) => {
+  const tab = e.target.closest('.tab');
+  if (tab) return go(tab.dataset.tab);
+  const el = e.target.closest('[data-action]');
+  if (!el || el.closest('.sheet-wrap')) return;
+  const a = el.dataset.action;
+  switch (a) {
+    case 'month-prev': return setMonth(addMonths(ui.month, -1));
+    case 'month-next': return setMonth(addMonths(ui.month, 1));
+    case 'month-pick': return monthPickerSheet();
+    case 'new-tx': return txFormSheet();
+    case 'new-wallet': return walletFormSheet({ category: el.dataset.category || 'expense' });
+    case 'wallet': return walletDetailSheet(el.dataset.id);
+    case 'edit-tx': return txFormSheet({ tx: S.transactions.find((t) => t.id === el.dataset.id) });
+    case 'explain': return explainSheet();
+    case 'copy-month': {
+      const n = await store.copyMonth(el.dataset.from, ui.month);
+      return toast(n ? `Copied ${n} wallet${n === 1 ? '' : 's'} from ${monthLabel(el.dataset.from)}. Transactions and money weren’t copied` : 'All of those wallets already exist this month', { type: n ? 'success' : 'info', duration: 3800 });
+    }
+    case 'starter': {
+      const n = await store.addStarterWallets(ui.month);
+      return toast(`${n} wallets added. Tap a wallet to set its budget`, { duration: 3800 });
+    }
+    case 'goto-backup':
+      go('data');
+      return setTimeout(() => document.getElementById('backup')?.scrollIntoView({ behavior: 'smooth' }), 50);
+    case 'scope':
+      ui.filters.scope = ui.filters.scope === 'month' ? 'all' : 'month';
+      return render();
+    case 'filter': return filterSheet(el.dataset.filter);
+    case 'clear-filters':
+      Object.assign(ui.filters, { type: '', category: '', wallet: '', q: '' });
+      return render();
+    case 'clear-search':
+      ui.filters.q = '';
+      return render();
+    case 'pdf': return exportPDF(el, el.dataset.mode);
+    case 'export-json': return exportJSON();
+    case 'clear-all': return clearAllData();
+    case 'theme':
+      await store.updateSettings({ theme: el.dataset.theme });
+      return applyTheme();
+  }
 });
 
-$('#theme-toggle').addEventListener('click', () => {
-  commit((s) => (s.settings.theme = resolvedTheme() === 'dark' ? 'light' : 'dark'));
-  applyTheme(true);
+let searchTimer;
+view.addEventListener('input', (e) => {
+  if (e.target.id !== 'tx-search') return;
+  ui.filters.q = e.target.value;
+  document.querySelector('.clear-search')?.toggleAttribute('hidden', !ui.filters.q);
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(renderTxResults, 120);
 });
 
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && sheets.length) closeSheets(1);
-});
+function filterSheet(kind) {
+  const f = ui.filters;
+  let options;
+  let title;
+  if (kind === 'type') {
+    title = 'Transaction type';
+    options = [['', 'All types'], ...TX_TYPE_KEYS.map((k) => [k, TX_TYPES[k].label])];
+  } else if (kind === 'category') {
+    title = 'Category';
+    options = [['', 'All categories'], ...CATEGORIES.map((c) => [c, CATEGORY_INFO[c].label])];
+  } else {
+    title = 'Wallet';
+    const src = f.scope === 'month' ? walletsForMonth(S.wallets, ui.month) : S.wallets;
+    const seen = new Map();
+    for (const w of src) {
+      if (f.category && w.category !== f.category) continue;
+      const key = `${w.category}|${w.name}`;
+      if (!seen.has(key.toLowerCase())) seen.set(key.toLowerCase(), [key, `${w.name}`, w.category]);
+    }
+    options = [['', 'All wallets'], ...[...seen.values()].sort((a, b) => CATEGORIES.indexOf(a[2]) - CATEGORIES.indexOf(b[2]) || a[1].localeCompare(b[1]))];
+  }
+  const current = f[kind];
+  openSheet({
+    title,
+    body: `<div class="card list-card">${options
+      .map(
+        ([v, label, cat]) => `<button class="list-item" data-v="${esc(v)}">
+          ${cat ? `<span class="cat-badge bg-${cat}" style="width:26px;height:26px">${icon(CATEGORY_ICON[cat])}</span>` : ''}
+          <span class="li-main"><span class="li-title" style="display:block;font-weight:${v === current ? 700 : 500}">${esc(label)}</span>${cat ? `<span class="li-sub" style="display:block">${CATEGORY_INFO[cat].label}</span>` : ''}</span>
+          ${v === current ? `<span class="li-end" style="color:var(--accent)">${icon('check')}</span>` : ''}
+        </button>`,
+      )
+      .join('')}${options.length === 1 ? '<p class="section-sub" style="padding:12px 0">No wallets to filter by.</p>' : ''}</div>`,
+    onMount(el, close) {
+      el.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-v]');
+        if (!b) return;
+        f[kind] = b.dataset.v;
+        close();
+        render();
+      });
+    },
+  });
+}
 
-// Another tab changed the data (e.g. desktop + installed PWA open together).
-window.addEventListener('storage', (e) => {
-  if (e.key && e.key !== STORAGE_KEY) return;
-  state = loadState();
-  applyTheme();
-  render();
-});
+/* ------------------------------------------------------------------ */
+/* Theme, routing, service worker                                      */
+/* ------------------------------------------------------------------ */
 
-/* ==================================================================== boot */
+const darkMQ = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const t = S.settings.theme || 'system';
+  try { localStorage.setItem('ledger:theme', t); } catch {}
+  document.documentElement.dataset.theme = t === 'system' ? (darkMQ.matches ? 'dark' : 'light') : t;
+}
+darkMQ.addEventListener?.('change', applyTheme);
 
-history.replaceState({ depth: 0 }, '');
+function daysAgo(d) {
+  const days = Math.floor((Date.now() - d.getTime()) / 864e5);
+  return days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
+}
+
+window.addEventListener('hashchange', () => go(location.hash.slice(1)));
+
+// Re-render when data changes (but not while a sheet is mid-animation of its own content)
+store.subscribe(() => render());
+
+// Swipe left/right on the app bar month switch to change month
+(() => {
+  const sw = document.querySelector('.month-switch');
+  let x0 = null;
+  sw.addEventListener('touchstart', (e) => (x0 = e.touches[0].clientX), { passive: true });
+  sw.addEventListener('touchend', (e) => {
+    if (x0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0;
+    if (Math.abs(dx) > 50) setMonth(addMonths(ui.month, dx < 0 ? 1 : -1));
+    x0 = null;
+  });
+})();
+
+try {
+  await store.load();
+} catch (e) {
+  console.error(e);
+  storageWarning = `Could not read saved data: ${e.message}`;
+}
 applyTheme();
-render();
-document.documentElement.classList.add('ready');
+ui.page = PAGES[location.hash.slice(1)] ? location.hash.slice(1) : 'dashboard';
+render({ keepScroll: false });
+
+// Ask the browser to keep our storage (prevents eviction under storage pressure).
+navigator.storage?.persist?.().catch(() => {});
+
+// When a new month begins while the app stays open, follow it if the user was on the current month.
+let lastCurrent = currentMonthKey();
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  const now = currentMonthKey();
+  if (now !== lastCurrent) {
+    if (ui.month === lastCurrent) setMonth(now);
+    lastCurrent = now;
+  }
+});
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('SW registration failed', err));
-  });
+  (async () => {
+    try {
+      const hadController = !!navigator.serviceWorker.controller;
+      const reg = await navigator.serviceWorker.register('./sw.js');
+      const notify = (w) =>
+        toast('A new version is available', { type: 'info', action: 'Update', onAction: () => w.postMessage('skip-waiting') });
+      if (reg.waiting && hadController) notify(reg.waiting);
+      reg.addEventListener('updatefound', () => {
+        const w = reg.installing;
+        w?.addEventListener('statechange', () => {
+          if (w.state === 'installed' && navigator.serviceWorker.controller) notify(w);
+        });
+      });
+      // Reload once when an update takes over (not on the very first install).
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || reloaded) return;
+        reloaded = true;
+        location.reload();
+      });
+      // Check for updates when the app comes back to the foreground.
+      document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && reg.update().catch(() => {}));
+    } catch (e) {
+      console.warn('Service worker registration failed', e);
+    }
+  })();
 }
 
-// Expose for debugging / automated tests.
-window.__budget = { get state() { return state; } };
+// Expose for debugging / tests
+window.__ledger = { store, ui, setMonth, go };

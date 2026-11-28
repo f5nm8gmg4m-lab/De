@@ -1,123 +1,274 @@
-// Unit tests for the pure money/date logic and persistence helpers.
-// Run with: npm test
+// Unit tests for the financial logic and store actions. Run: npm test
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  convert, walletStats, totals, tripStats, dailySeries, parseAmount, formatMoney, daysInclusive,
+  parseAmount,
+  formatMoney,
+  addMonths,
+  monthSummary,
+  cumulativeSavings,
+  walletStats,
+  validateTransaction,
+  previousBudgetMonth,
+  defaultDateFor,
+  isISODate,
+  trend,
 } from '../js/calc.js';
-import { normalizeState, loadState, saveState, defaultState, STORAGE_KEY } from '../js/store.js';
+import { createStore, parseBackup, ValidationError } from '../js/store.js';
+import { memoryAdapter } from '../js/db.js';
 
-const settings = { rate: 40, threshold: 80, tripStart: '', tripEnd: '', theme: 'system' };
-const food = { id: 'f', name: 'Food', budget: 100, budgetCurrency: 'SAR', spendCurrency: 'JPY', color: '#2a78d6' };
-const exp = (amount, walletId = 'f', date = '2026-10-20', currency = 'JPY') => ({ id: Math.random() + '', walletId, amount, currency, date, note: '', createdAt: 1 });
+const SAR = (n) => Math.round(n * 100);
 
-test('convert SAR <-> JPY using "1 SAR = X JPY"', () => {
-  assert.equal(convert(100, 'SAR', 'JPY', 40), 4000);
-  assert.equal(convert(4000, 'JPY', 'SAR', 40), 100);
-  assert.equal(convert(5, 'JPY', 'JPY', 40), 5);
+async function freshStore(adapter = memoryAdapter()) {
+  const store = createStore(adapter);
+  await store.load();
+  return store;
+}
+const stat = (store, id) => walletStats(store.state.wallets.find((w) => w.id === id), store.state.transactions);
+
+/* ---------------- Required scenarios ---------------- */
+
+test('Scenario A: global savings is cumulative, March wallet starts at 0', async () => {
+  const s = await freshStore();
+  const jan = await s.addWallet({ month: '2026-01', category: 'savings', name: 'Emergency fund', budget: SAR(3000) });
+  const feb = await s.addWallet({ month: '2026-02', category: 'savings', name: 'Emergency fund', budget: SAR(2000) });
+  await s.addTransaction({ type: 'saving', amount: SAR(3000), date: '2026-01-25', walletId: jan.id });
+  await s.addTransaction({ type: 'saving', amount: SAR(2000), date: '2026-02-25', walletId: feb.id });
+
+  // March: user copies the structure — but money must NOT be carried over.
+  const copied = await s.copyMonth('2026-02', '2026-03');
+  assert.equal(copied, 1);
+  const mar = s.state.wallets.find((w) => w.month === '2026-03');
+
+  assert.equal(cumulativeSavings(s.state.transactions), SAR(5000));
+  assert.equal(stat(s, mar.id).used, 0, 'March savings wallet shows 0');
+  assert.equal(monthSummary('2026-03', s.state.wallets, s.state.transactions).netSavings, 0);
+  // Historical wallets keep their own figures
+  assert.equal(stat(s, jan.id).used, SAR(3000));
+  assert.equal(stat(s, feb.id).used, SAR(2000));
 });
 
-test('expenses are deducted from the right wallet', () => {
-  const s = walletStats(food, [exp(1000), exp(500, 'other')], settings);
-  assert.equal(s.spentJPY, 1000);
-  assert.equal(s.spentSAR, 25);
-  assert.equal(s.remainingSAR, 75);
-  assert.equal(s.remainingJPY, 3000);
-  assert.equal(s.pct, 25);
-  assert.equal(s.status, 'ok');
+test('Scenario B & C: expense deducts from the wallet, deleting it restores the balance', async () => {
+  const s = await freshStore();
+  const food = await s.addWallet({ month: '2026-11', category: 'expense', name: 'Food', budget: SAR(500) });
+  const tx = await s.addTransaction({ type: 'expense', amount: SAR(200), date: '2026-11-10', walletId: food.id });
+  assert.equal(stat(s, food.id).remaining, SAR(300));
+  assert.equal(stat(s, food.id).used, SAR(200));
+  assert.equal(stat(s, food.id).pct, 40);
+
+  await s.deleteTransaction(tx.id);
+  assert.equal(stat(s, food.id).remaining, SAR(500));
+  assert.equal(stat(s, food.id).used, 0);
 });
 
-test('wallet turns red at the threshold and shows over budget when exceeded', () => {
-  assert.equal(walletStats(food, [exp(3199)], settings).status, 'ok'); // 79.975 %
-  assert.equal(walletStats(food, [exp(3200)], settings).status, 'alert'); // exactly 80 %
-  assert.equal(walletStats(food, [exp(4000)], settings).status, 'alert'); // exactly 100 % = not over
-  const over = walletStats(food, [exp(4400)], settings);
-  assert.equal(over.status, 'over');
-  assert.equal(over.remainingSAR, -10);
-  // Adjustable threshold.
-  assert.equal(walletStats(food, [exp(3200)], { ...settings, threshold: 90 }).status, 'ok');
+test('Scenario D: switching months never changes January', async () => {
+  const s = await freshStore();
+  const salJan = await s.addWallet({ month: '2026-01', category: 'income', name: 'Salary', budget: SAR(5600) });
+  const foodJan = await s.addWallet({ month: '2026-01', category: 'expense', name: 'Food', budget: SAR(1200) });
+  await s.addTransaction({ type: 'income', amount: SAR(5600), date: '2026-01-27', walletId: salJan.id });
+  await s.addTransaction({ type: 'expense', amount: SAR(1000), date: '2026-01-12', walletId: foodJan.id });
+  const before = monthSummary('2026-01', s.state.wallets, s.state.transactions);
+
+  // Work in February, including copying the budget and editing it
+  await s.copyMonth('2026-01', '2026-02');
+  const foodFeb = s.state.wallets.find((w) => w.month === '2026-02' && w.name === 'Food');
+  await s.updateWallet(foodFeb.id, { budget: SAR(1500) });
+  await s.addTransaction({ type: 'expense', amount: SAR(1500), date: '2026-02-03', walletId: foodFeb.id });
+
+  const after = monthSummary('2026-01', s.state.wallets, s.state.transactions);
+  assert.deepEqual(after, before);
+  assert.equal(s.state.wallets.find((w) => w.id === foodJan.id).budget, SAR(1200));
+  assert.equal(after.expense, SAR(1000));
 });
 
-test('changing the exchange rate recalculates everything', () => {
-  const e = [exp(2000)];
-  assert.equal(walletStats(food, e, settings).spentSAR, 50);
-  const r50 = walletStats(food, e, { ...settings, rate: 50 });
-  assert.equal(r50.spentSAR, 40);
-  assert.equal(r50.remainingJPY, 3000); // 60 SAR * 50
-  assert.equal(walletStats(food, e, { ...settings, rate: 20 }).status, 'alert'); // exactly 100 SAR
-  assert.equal(walletStats(food, e, { ...settings, rate: 19 }).status, 'over'); // 105.26 SAR
+test('Scenario E: 1,000 saved then 300 withdrawn → cumulative +700', async () => {
+  const s = await freshStore();
+  const ef = await s.addWallet({ month: '2026-04', category: 'savings', name: 'Emergency fund', budget: SAR(1000) });
+  const start = cumulativeSavings(s.state.transactions);
+  await s.addTransaction({ type: 'saving', amount: SAR(1000), date: '2026-04-02', walletId: ef.id });
+  await s.addTransaction({ type: 'withdrawal', amount: SAR(300), date: '2026-04-20', walletId: ef.id });
+  assert.equal(cumulativeSavings(s.state.transactions) - start, SAR(700));
+  assert.equal(stat(s, ef.id).used, SAR(700));
 });
 
-test('totals and trip pace', () => {
-  const shop = { ...food, id: 's', name: 'Shop', budget: 300 };
-  const e = [exp(1000, 'f', '2026-10-20'), exp(4000, 's', '2026-10-21')];
-  const t = totals([food, shop], e, settings);
-  assert.equal(t.budgetSAR, 400);
-  assert.equal(t.spentSAR, 125);
-  assert.equal(t.remainingJPY, 11000);
-
-  const st = { ...settings, tripStart: '2026-10-20', tripEnd: '2026-10-29' };
-  const ts = tripStats([food, shop], e, st, '2026-10-24');
-  assert.equal(ts.elapsedDays, 5);
-  assert.equal(ts.avgDailySAR, 25);
-  assert.equal(ts.daysLeft, 6); // 24..29 inclusive
-  assert.equal(ts.dailyAllowanceSAR, 275 / 6);
-  assert.equal(ts.tripElapsedPct, 50);
-  // Before the trip: days left = whole trip.
-  assert.equal(tripStats([food], [], st, '2026-10-01').daysLeft, 10);
-  // After the trip.
-  assert.equal(tripStats([food], [], st, '2026-11-05').daysLeft, 0);
+test('Spec example: 3,000 + 2,000 saved, 500 withdrawn in March → 4,500', async () => {
+  const s = await freshStore();
+  const w = {};
+  for (const m of ['01', '02', '03']) w[m] = await s.addWallet({ month: `2026-${m}`, category: 'savings', name: 'Fund', budget: 0 });
+  await s.addTransaction({ type: 'saving', amount: SAR(3000), date: '2026-01-31', walletId: w['01'].id });
+  await s.addTransaction({ type: 'saving', amount: SAR(2000), date: '2026-02-28', walletId: w['02'].id });
+  await s.addTransaction({ type: 'withdrawal', amount: SAR(500), date: '2026-03-15', walletId: w['03'].id });
+  assert.equal(cumulativeSavings(s.state.transactions), SAR(4500));
+  // Withdrawal returns money to March's available balance
+  assert.equal(monthSummary('2026-03', s.state.wallets, s.state.transactions).actualRemaining, SAR(500));
+  // As-of-month balances
+  assert.equal(cumulativeSavings(s.state.transactions, '2026-01'), SAR(3000));
+  assert.equal(cumulativeSavings(s.state.transactions, '2026-02'), SAR(5000));
 });
 
-test('daily series fills gaps with zero', () => {
-  const s = dailySeries([food], [exp(400, 'f', '2026-10-20'), exp(800, 'f', '2026-10-22')], settings, '2026-10-23');
-  assert.deepEqual(s.map((d) => d.sar), [10, 0, 20, 0]);
-  assert.equal(daysInclusive('2026-10-20', '2026-10-23'), 4);
+/* ---------------- KPI formulas ---------------- */
+
+test('Actual remaining and expected balance use the right formulas, no double counting', async () => {
+  const s = await freshStore();
+  const M = '2026-11';
+  const sal = await s.addWallet({ month: M, category: 'income', name: 'Salary', budget: SAR(5600) });
+  const extra = await s.addWallet({ month: M, category: 'income', name: 'Additional income', budget: SAR(500) });
+  const food = await s.addWallet({ month: M, category: 'expense', name: 'Food', budget: SAR(500) });
+  const trans = await s.addWallet({ month: M, category: 'expense', name: 'Transportation', budget: SAR(300) });
+  const cc = await s.addWallet({ month: M, category: 'debt', name: 'Credit card', budget: SAR(500) });
+  const net = await s.addWallet({ month: M, category: 'bill', name: 'Internet', budget: SAR(200) });
+  const ef = await s.addWallet({ month: M, category: 'savings', name: 'Emergency', budget: SAR(1000) });
+  const tf = await s.addWallet({ month: M, category: 'savings', name: 'Travel', budget: SAR(500) });
+
+  await s.addTransaction({ type: 'income', amount: SAR(5600), date: `${M}-01`, walletId: sal.id });
+  await s.addTransaction({ type: 'expense', amount: SAR(180), date: `${M}-05`, walletId: food.id });
+  await s.addTransaction({ type: 'debt', amount: SAR(500), date: `${M}-06`, walletId: cc.id });
+  await s.addTransaction({ type: 'bill', amount: SAR(200), date: `${M}-07`, walletId: net.id });
+  await s.addTransaction({ type: 'saving', amount: SAR(1000), date: `${M}-08`, walletId: ef.id });
+  // Transfer between savings wallets: must not count as new savings
+  await s.addTransaction({ type: 'transfer', amount: SAR(200), date: `${M}-09`, walletId: ef.id, toWalletId: tf.id });
+
+  const sum = monthSummary(M, s.state.wallets, s.state.transactions);
+  assert.equal(sum.income, SAR(5600));
+  assert.equal(sum.spent, SAR(180));
+  assert.equal(sum.netSavings, SAR(1000));
+  // 5600 − 180 − 500 − 200 − 1000
+  assert.equal(sum.actualRemaining, SAR(3720));
+  // Expected: income (5600 + 500 not received yet = 6100) − 800 − 500 − 200 − 1500
+  assert.equal(sum.expectedBalance, SAR(3100));
+  assert.equal(cumulativeSavings(s.state.transactions), SAR(1000), 'transfer is not new savings');
+  assert.equal(stat(s, ef.id).used, SAR(800));
+  assert.equal(stat(s, tf.id).used, SAR(200));
+  // unused budgets are not expenses
+  assert.equal(stat(s, trans.id).used, 0);
+  void extra;
 });
 
-test('input validation rejects empty, zero, negative and junk amounts', () => {
-  for (const bad of ['', '  ', '0', '-5', 'abc', '1e5', '--1', '1.2.3']) assert.equal(parseAmount(bad).ok, false, bad);
-  assert.deepEqual(parseAmount('1,500'), { ok: true, value: 1500 });
-  assert.deepEqual(parseAmount('12.5'), { ok: true, value: 12.5 });
+test('Expected income uses actual when more was received than planned', async () => {
+  const s = await freshStore();
+  const sal = await s.addWallet({ month: '2026-05', category: 'income', name: 'Salary', budget: SAR(5000) });
+  await s.addTransaction({ type: 'income', amount: SAR(5600), date: '2026-05-27', walletId: sal.id });
+  assert.equal(monthSummary('2026-05', s.state.wallets, s.state.transactions).expectedBalance, SAR(5600));
 });
 
-test('formatting', () => {
-  assert.equal(formatMoney(12345.4, 'JPY'), '¥12,345');
-  assert.equal(formatMoney(1234.5, 'SAR'), 'SAR 1,234.50');
-  assert.equal(formatMoney(-10, 'SAR'), '−SAR 10.00');
+test('Editing a transaction recalculates; moving it to another month updates both months', async () => {
+  const s = await freshStore();
+  const a = await s.addWallet({ month: '2026-06', category: 'expense', name: 'Food', budget: SAR(500) });
+  const b = await s.addWallet({ month: '2026-07', category: 'expense', name: 'Food', budget: SAR(500) });
+  const t = await s.addTransaction({ type: 'expense', amount: SAR(50), date: '2026-06-10', walletId: a.id });
+  await s.updateTransaction(t.id, { amount: SAR(80) });
+  assert.equal(stat(s, a.id).remaining, SAR(420));
+  // Date in July with a June wallet is rejected
+  await assert.rejects(s.updateTransaction(t.id, { date: '2026-07-02' }), ValidationError);
+  await s.updateTransaction(t.id, { date: '2026-07-02', walletId: b.id });
+  assert.equal(stat(s, a.id).remaining, SAR(500));
+  assert.equal(stat(s, b.id).remaining, SAR(420));
+  assert.equal(s.state.transactions[0].month, '2026-07');
 });
 
-test('persistence round-trip and graceful failure', () => {
-  const mem = new Map();
-  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
-  const s = defaultState();
-  s.wallets.push(food);
-  s.expenses.push(exp(1000));
-  s.settings.rate = 41.5;
-  s.settings.theme = 'dark';
-  assert.equal(saveState(s, storage), true);
-  const back = loadState(storage);
-  assert.equal(back.settings.rate, 41.5);
-  assert.equal(back.settings.theme, 'dark');
-  assert.equal(back.wallets.length, 1);
-  assert.equal(back.expenses[0].amount, 1000);
-
-  const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('quota'); } };
-  assert.equal(saveState(s, broken), false);
-  assert.deepEqual(loadState(broken), defaultState());
-  mem.set(STORAGE_KEY, '{not json');
-  assert.deepEqual(loadState(storage), defaultState());
+test('Overspending gives negative remaining and "over" state; warning threshold', async () => {
+  const s = await freshStore();
+  const w = await s.addWallet({ month: '2026-08', category: 'expense', name: 'Shopping', budget: SAR(400) });
+  await s.addTransaction({ type: 'expense', amount: SAR(330), date: '2026-08-01', walletId: w.id });
+  assert.equal(stat(s, w.id).state, 'warn');
+  await s.addTransaction({ type: 'expense', amount: SAR(100), date: '2026-08-02', walletId: w.id });
+  const st = stat(s, w.id);
+  assert.equal(st.remaining, SAR(-30));
+  assert.equal(st.state, 'over');
+  assert.equal(st.pct, 108);
 });
 
-test('import normalisation drops invalid data', () => {
-  assert.throws(() => normalizeState({ hello: 1 }));
-  const n = normalizeState({
-    settings: { rate: -3, threshold: 500 },
-    wallets: [food, { id: 'bad', name: 'x', budget: -1 }],
-    expenses: [exp(100), exp(-5), exp(100, 'missing'), { ...exp(1), date: '2026-13-45' }],
-  });
-  assert.equal(n.settings.rate, 40);
-  assert.equal(n.settings.threshold, 100);
-  assert.equal(n.wallets.length, 1);
-  assert.equal(n.expenses.length, 1);
+test('Validation: wrong wallet category, wallet of other month, over-withdrawal, duplicates', async () => {
+  const s = await freshStore();
+  const food = await s.addWallet({ month: '2026-09', category: 'expense', name: 'Food', budget: 0 });
+  const sv = await s.addWallet({ month: '2026-09', category: 'savings', name: 'Fund', budget: 0 });
+  await assert.rejects(s.addTransaction({ type: 'income', amount: 100, date: '2026-09-01', walletId: food.id }), /not an income wallet/);
+  await assert.rejects(s.addTransaction({ type: 'expense', amount: 100, date: '2026-10-01', walletId: food.id }), /belongs to September 2026/);
+  await assert.rejects(s.addTransaction({ type: 'expense', amount: 0, date: '2026-09-01', walletId: food.id }), /greater than zero/);
+  await assert.rejects(s.addTransaction({ type: 'withdrawal', amount: 100, date: '2026-09-01', walletId: sv.id }), /at most/);
+  await assert.rejects(s.addWallet({ month: '2026-09', category: 'expense', name: ' food ', budget: 0 }), /already exists/);
+  // Same name in another category or month is fine
+  await s.addWallet({ month: '2026-09', category: 'bill', name: 'Food', budget: 0 });
+  await s.addWallet({ month: '2026-10', category: 'expense', name: 'Food', budget: 0 });
+  await assert.rejects(
+    s.addTransaction({ type: 'transfer', amount: 100, date: '2026-09-02', walletId: sv.id, toWalletId: sv.id }),
+    /two different/,
+  );
+  assert.equal(validateTransaction({ type: 'expense', amount: 100, date: '2026-02-30', month: '2026-02', walletId: food.id }, s.state.wallets), 'Choose a valid date.');
+});
+
+test('Deleting a wallet removes its transactions; category locked when it has transactions', async () => {
+  const s = await freshStore();
+  const w = await s.addWallet({ month: '2026-09', category: 'expense', name: 'Food', budget: SAR(100) });
+  await s.addTransaction({ type: 'expense', amount: SAR(10), date: '2026-09-01', walletId: w.id });
+  await assert.rejects(s.updateWallet(w.id, { category: 'bill' }), /category/);
+  await s.updateWallet(w.id, { name: 'Groceries', budget: SAR(150) });
+  assert.equal(stat(s, w.id).remaining, SAR(140));
+  assert.equal(await s.deleteWallet(w.id), 1);
+  assert.equal(s.state.transactions.length, 0);
+});
+
+/* ---------------- Persistence & backup ---------------- */
+
+test('Data persists through the adapter (reload)', async () => {
+  const adapter = memoryAdapter();
+  const s1 = await freshStore(adapter);
+  const w = await s1.addWallet({ month: '2026-01', category: 'expense', name: 'Food', budget: SAR(500) });
+  await s1.addTransaction({ type: 'expense', amount: SAR(50), date: '2026-01-10', walletId: w.id, note: 'Lunch' });
+  await s1.updateSettings({ currency: 'USD' });
+  const s2 = await freshStore(adapter);
+  assert.equal(s2.state.wallets.length, 1);
+  assert.equal(s2.state.transactions[0].note, 'Lunch');
+  assert.equal(s2.state.settings.currency, 'USD');
+});
+
+test('Backup round-trip and restore; invalid records skipped; bad files rejected', async () => {
+  const s = await freshStore();
+  const w = await s.addWallet({ month: '2026-01', category: 'savings', name: 'Fund', budget: SAR(500) });
+  await s.addTransaction({ type: 'saving', amount: SAR(300), date: '2026-01-10', walletId: w.id });
+  const json = JSON.parse(JSON.stringify(s.exportBackup()));
+  json.transactions.push({ id: 'bad', type: 'expense', amount: 5, date: '2026-01-02', walletId: w.id }); // wrong category
+
+  const parsed = parseBackup(json);
+  assert.equal(parsed.skipped, 1);
+  const t = await freshStore();
+  await t.restoreBackup(parsed);
+  assert.equal(cumulativeSavings(t.state.transactions), SAR(300));
+  assert.equal(t.state.wallets[0].name, 'Fund');
+
+  assert.throws(() => parseBackup([]), ValidationError);
+  assert.throws(() => parseBackup({ app: 'other', wallets: [], transactions: [] }), /different app/);
+  assert.throws(() => parseBackup({ foo: 1 }), /missing/);
+
+  await t.clearAll();
+  assert.equal(t.state.wallets.length + t.state.transactions.length, 0);
+});
+
+/* ---------------- Helpers ---------------- */
+
+test('parseAmount / formatMoney', () => {
+  assert.equal(parseAmount('1,250.5'), 125050);
+  assert.equal(parseAmount('0.1'), 10);
+  assert.equal(parseAmount('٥٠'), 5000);
+  assert.equal(parseAmount('SAR 20'), 2000);
+  assert.ok(Number.isNaN(parseAmount('abc')));
+  assert.ok(Number.isNaN(parseAmount('')));
+  assert.equal(parseAmount('0.1') + parseAmount('0.2'), 30); // no float drift
+  assert.equal(formatMoney(123450), 'SAR 1,234.50');
+  assert.equal(formatMoney(500000, { decimals: false }), 'SAR 5,000');
+  assert.equal(formatMoney(-3000), '-SAR 30.00');
+  assert.equal(formatMoney(2000, { sign: true }), '+SAR 20.00');
+});
+
+test('Month helpers', () => {
+  assert.equal(addMonths('2026-12', 1), '2027-01');
+  assert.equal(addMonths('2026-01', -1), '2025-12');
+  assert.equal(addMonths('2026-03', -14), '2025-01');
+  assert.equal(previousBudgetMonth([{ month: '2025-11' }, { month: '2026-01' }, { month: '2026-04' }], '2026-03'), '2026-01');
+  assert.equal(defaultDateFor('2026-11', new Date(2026, 10, 28)), '2026-11-28');
+  assert.equal(defaultDateFor('2026-02', new Date(2026, 10, 28)), '2026-02-01');
+  assert.ok(isISODate('2028-02-29'));
+  assert.ok(!isISODate('2026-02-29'));
+  const tr = trend([], [], '2026-02', 3);
+  assert.deepEqual(tr.map((r) => r.month), ['2025-12', '2026-01', '2026-02']);
 });

@@ -1,120 +1,130 @@
 /**
- * charts.js — tiny dependency-free charts (HTML + inline SVG).
- * Kept deliberately small so the app stays fast and works offline.
+ * charts.js — small dependency-free charts.
+ *  - breakdownBars: horizontal bars, direct-labelled (name + value), one per row
+ *  - trendChart:   grouped vertical bars (income vs spending vs saved) per month,
+ *                  with legend, hover/tap tooltip and a table view.
+ * Colours come from CSS custom properties so light/dark themes stay in sync.
  */
-import { formatMoney } from './calc.js';
+import { esc } from './ui.js';
+import { MONTH_SHORT } from './calc.js';
 
-const esc = (s) =>
-  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-
-/**
- * Horizontal bar list: spending by wallet. Each row is labelled directly
- * (name + value), so colour is never the only way to identify a wallet.
- * rows: [{ name, color, sar, jpy }]
- */
-export function walletBars(rows) {
-  const max = Math.max(...rows.map((r) => r.sar), 0);
-  return `<ul class="hbars" role="list">${rows
-    .map((r) => {
-      const w = max > 0 ? (r.sar / max) * 100 : 0;
-      return `<li class="hbar" title="${esc(r.name)}: ${formatMoney(r.jpy, 'JPY')} (${formatMoney(r.sar, 'SAR')})">
-        <div class="hbar-head">
-          <span class="hbar-name"><i class="dot" style="background:${r.color}"></i>${esc(r.name)}</span>
-          <span class="hbar-val">${formatMoney(r.jpy, 'JPY')} <small>${formatMoney(r.sar, 'SAR')}</small></span>
-        </div>
-        <div class="hbar-track"><div class="hbar-fill" style="--w:${w.toFixed(2)}%;background:${r.color}"></div></div>
-      </li>`;
-    })
-    .join('')}</ul>`;
+/** rows: [{ label, value, color (css var), note }] — value in minor units. */
+export function breakdownBars(rows, fmt) {
+  const max = Math.max(1, ...rows.map((r) => r.value));
+  return `<div class="bars">${rows
+    .map(
+      (r) => `<div class="bar-row">
+        <span class="bl"><i style="background:${r.color}"></i>${esc(r.label)}</span>
+        <span class="bv num">${esc(fmt(r.value))}${r.note ? ` <small class="section-sub">${esc(r.note)}</small>` : ''}</span>
+        <span class="bt"><span style="width:${Math.max(r.value > 0 ? 1.5 : 0, (r.value / max) * 100)}%;background:${r.color}"></span></span>
+      </div>`,
+    )
+    .join('')}</div>`;
 }
 
-/** Pick a "nice" axis maximum (1, 2, 2.5, 5 × 10^n). */
-function niceMax(v) {
-  if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
-  return 10 * p;
-}
+const SERIES = [
+  { key: 'income', label: 'Income', color: 'var(--c-income)' },
+  { key: 'spending', label: 'Spending', color: 'var(--c-expense)' },
+  { key: 'saved', label: 'Saved', color: 'var(--c-savings)' },
+];
 
-const shortDate = (iso) => {
-  const [y, m, d] = iso.split('-').map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-};
-
-/**
- * Vertical bar chart of spending per day (SAR on the axis, JPY in the tooltip).
- * series: [{ date, sar }], rate for JPY equivalents.
- * Returns an HTML string; call `bindDailyChart` after inserting it for tooltips.
- */
-export function dailyBars(series, rate, today, availWidth = 300) {
-  const n = series.length;
+/** data: [{ month, income, spending, saved }] */
+export function trendChart(data, fmt, fmtShort) {
+  const W = 340;
+  const H = 180;
   const padL = 44;
-  const padR = 8;
-  const gap = 6;
-  // Fill the card when there are few days; scroll horizontally when many.
-  const barW = Math.min(36, Math.max(18, (availWidth - padL - padR) / n - gap));
-  const padT = 12;
-  const plotH = 150;
-  const padB = 26;
-  const width = Math.max(availWidth, padL + padR + n * (barW + gap));
-  const height = padT + plotH + padB;
-  const max = niceMax(Math.max(...series.map((s) => s.sar), 0));
-  const y = (v) => padT + plotH - (v / max) * plotH;
+  const padB = 22;
+  const padT = 8;
+  const innerW = W - padL - 4;
+  const innerH = H - padB - padT;
+  const values = data.flatMap((d) => SERIES.map((s) => d[s.key]));
+  const maxV = Math.max(1, ...values);
+  const minV = Math.min(0, ...values);
+  const nice = niceScale(minV, maxV);
+  const y = (v) => padT + innerH - ((v - nice.min) / (nice.max - nice.min)) * innerH;
+  const groupW = innerW / data.length;
+  const barW = Math.min(12, (groupW - 10) / SERIES.length - 2);
 
-  // 3 recessive gridlines + labels.
   let grid = '';
-  for (let i = 0; i <= 2; i++) {
-    const v = (max / 2) * i;
-    const gy = y(v);
-    grid += `<line x1="${padL}" x2="${width - padR}" y1="${gy}" y2="${gy}" class="${i === 0 ? 'axis' : 'grid'}"/>`;
-    grid += `<text x="${padL - 6}" y="${gy + 4}" text-anchor="end" class="tick">${v >= 1000 ? `${+(v / 1000).toFixed(1)}k` : +v.toFixed(0)}</text>`;
+  for (let v = nice.min; v <= nice.max + 1e-9; v += nice.step) {
+    const yy = y(v).toFixed(1);
+    grid += `<line x1="${padL}" x2="${W - 4}" y1="${yy}" y2="${yy}" stroke="var(--line)" stroke-width="1" ${v === 0 ? '' : 'stroke-dasharray="2 4"'}/>
+      <text x="${padL - 6}" y="${yy}" dy="3.5" text-anchor="end" font-size="10" fill="var(--muted)">${esc(fmtShort(v))}</text>`;
   }
-
-  // Label every Nth day, counted back from the newest so labels never collide.
-  const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor((width - padL) / 52))));
   let bars = '';
-  series.forEach((s, i) => {
-    const x = padL + gap / 2 + i * (barW + gap);
-    const h = Math.max(0, plotH - (y(s.sar) - padT));
-    const r = Math.min(4, h);
-    const top = padT + plotH - h;
-    // Bar with rounded top corners, anchored flat on the baseline.
-    const path =
-      h > 0
-        ? `M${x},${padT + plotH} V${top + r} Q${x},${top} ${x + r},${top} H${x + barW - r} Q${x + barW},${top} ${x + barW},${top + r} V${padT + plotH} Z`
-        : '';
-    const label = `${shortDate(s.date)}: ${formatMoney(s.sar * rate, 'JPY')} (${formatMoney(s.sar, 'SAR')})`;
-    bars += `<g class="dbar${s.date === today ? ' is-today' : ''}" data-tip="${esc(label)}" tabindex="0" role="img" aria-label="${esc(label)}">
-      <rect x="${x - gap / 2}" y="${padT}" width="${barW + gap}" height="${plotH}" class="hit"/>
-      ${path ? `<path d="${path}"/>` : ''}
-    </g>`;
-    if ((n - 1 - i) % every === 0) {
-      bars += `<text x="${x + barW / 2}" y="${height - 8}" text-anchor="middle" class="tick">${shortDate(s.date)}</text>`;
-    }
+  let hits = '';
+  data.forEach((d, i) => {
+    const gx = padL + i * groupW;
+    const total = SERIES.length * barW + (SERIES.length - 1) * 2;
+    const x0 = gx + (groupW - total) / 2;
+    SERIES.forEach((s, j) => {
+      const v = d[s.key];
+      const x = x0 + j * (barW + 2);
+      const y0 = y(0);
+      const y1 = y(v);
+      const h = Math.abs(y1 - y0);
+      if (h < 0.5) return;
+      const top = Math.min(y0, y1);
+      // rounded data-end, square at the baseline
+      const r = Math.min(4, h, barW / 2);
+      const path =
+        v >= 0
+          ? `M${x},${y0} V${top + r} Q${x},${top} ${x + r},${top} H${x + barW - r} Q${x + barW},${top} ${x + barW},${top + r} V${y0} Z`
+          : `M${x},${y0} V${top + h - r} Q${x},${top + h} ${x + r},${top + h} H${x + barW - r} Q${x + barW},${top + h} ${x + barW},${top + h - r} V${y0} Z`;
+      bars += `<path d="${path}" fill="${s.color}"/>`;
+    });
+    const [yy, mm] = d.month.split('-');
+    bars += `<text x="${gx + groupW / 2}" y="${H - 6}" text-anchor="middle" font-size="10.5" fill="var(--muted)">${MONTH_SHORT[+mm - 1]}${mm === '01' ? ` ’${yy.slice(2)}` : ''}</text>`;
+    hits += `<rect class="hit" data-i="${i}" x="${gx}" y="${padT}" width="${groupW}" height="${innerH + padB}" fill="transparent"/>`;
   });
 
-  return `<div class="chart-scroll"><svg class="daily" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-label="Spending per day in SAR">
-    ${grid}${bars}
-    <text x="4" y="${padT + 4}" class="tick unit">SAR</text>
-  </svg></div><div class="chart-tip" role="status" aria-live="polite"></div>`;
+  const id = `tc${Math.random().toString(36).slice(2, 8)}`;
+  const legend = `<div class="chart-legend">${SERIES.map((s) => `<span><i style="background:${s.color}"></i>${s.label}</span>`).join('')}</div>`;
+  const table = `<details class="table-toggle"><summary>Show as table</summary><table class="data-table num"><thead><tr><th>Month</th>${SERIES.map(
+    (s) => `<th>${s.label}</th>`,
+  ).join('')}</tr></thead><tbody>${data
+    .map((d) => `<tr><td>${esc(labelOf(d.month))}</td>${SERIES.map((s) => `<td>${esc(fmt(d[s.key]))}</td>`).join('')}</tr>`)
+    .join('')}</tbody></table></details>`;
+
+  const html = `${legend}<div class="chart-wrap" id="${id}">
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Income, spending and savings for the last ${data.length} months">${grid}${bars}${hits}</svg>
+    <div class="chart-tip" aria-hidden="true"></div></div>${table}`;
+
+  const mount = (root) => {
+    const wrap = root.querySelector(`#${id}`);
+    if (!wrap) return;
+    const tip = wrap.querySelector('.chart-tip');
+    const svg = wrap.querySelector('svg');
+    const show = (rect) => {
+      const d = data[+rect.dataset.i];
+      tip.innerHTML = `<b>${esc(labelOf(d.month))}</b>${SERIES.map((s) => `${s.label}: ${esc(fmt(d[s.key]))}`).join('<br>')}`;
+      const box = svg.getBoundingClientRect();
+      const scale = box.width / W;
+      const cx = (+rect.getAttribute('x') + +rect.getAttribute('width') / 2) * scale;
+      const clamped = Math.min(Math.max(cx, 80), box.width - 80);
+      tip.style.left = `${clamped}px`;
+      tip.style.top = `${padT * scale}px`;
+      tip.classList.add('show');
+    };
+    wrap.querySelectorAll('.hit').forEach((r) => {
+      r.addEventListener('pointerenter', () => show(r));
+      r.addEventListener('click', () => show(r));
+    });
+    wrap.addEventListener('pointerleave', () => tip.classList.remove('show'));
+  };
+  return { html, mount };
 }
 
-/** Attach tap / hover / focus tooltips to a rendered daily chart. */
-export function bindDailyChart(container) {
-  const tip = container.querySelector('.chart-tip');
-  const bars = container.querySelectorAll('.dbar');
-  if (!tip) return;
-  const show = (g) => {
-    bars.forEach((b) => b.classList.toggle('is-active', b === g));
-    tip.textContent = g.dataset.tip;
-    tip.classList.add('show');
-  };
-  bars.forEach((g) => {
-    g.addEventListener('pointerenter', () => show(g));
-    g.addEventListener('click', () => show(g));
-    g.addEventListener('focus', () => show(g));
-  });
-  // Start scrolled to the most recent days.
-  const scroller = container.querySelector('.chart-scroll');
-  if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+function labelOf(m) {
+  const [y, mm] = m.split('-');
+  return `${MONTH_SHORT[+mm - 1]} ${y}`;
+}
+
+function niceScale(min, max, ticks = 4) {
+  const range = max - min || 1;
+  const rough = range / ticks;
+  const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+  const norm = rough / mag;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * mag;
+  return { min: Math.floor(min / step) * step, max: Math.ceil(max / step) * step || step, step };
 }
