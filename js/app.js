@@ -17,7 +17,6 @@ import {
   formatMoney,
   isISODate,
   monthLabel,
-  monthOf,
   monthSummary,
   monthsWithData,
   parseAmount,
@@ -27,7 +26,15 @@ import {
   txForMonth,
   walletStats,
   walletsForMonth,
+  budgetLabel,
+  budgetMonthOf,
+  budgetPeriod,
+  currentBudgetMonth,
+  formatPeriod,
+  normalizeCycle,
+  periodAdjustment,
 } from './calc.js';
+import { seasonFor } from './seasons.js';
 import { createStore, parseBackup, ValidationError, CURRENCIES } from './store.js';
 import { openIndexedDB, memoryAdapter } from './db.js';
 import { esc, icon, toast, openSheet, confirmDialog, setFormError, saveFile, CATEGORY_ICON, TYPE_ICON } from './ui.js';
@@ -60,6 +67,8 @@ const fab = document.querySelector('.fab');
 const PAGES = { dashboard: 'Dashboard', transactions: 'Transactions', data: 'Data & Reports' };
 
 const warnAt = () => (S.settings.warnAt || 80) / 100;
+const cycle = () => S.settings.cycle;
+const periodText = (month, o) => formatPeriod(budgetPeriod(month, cycle()), o);
 const m = (v, o = {}) => formatMoney(v, { currency: S.settings.currency, ...o });
 const mShort = (v) => {
   const a = Math.abs(v / 100);
@@ -78,6 +87,8 @@ function render({ keepScroll = true } = {}) {
   document.body.dataset.page = ui.page;
   document.getElementById('page-title').textContent = PAGES[ui.page];
   document.getElementById('month-label').textContent = monthLabel(ui.month);
+  document.getElementById('month-period').textContent = periodText(ui.month, { short: true });
+  applySeason();
   document.querySelectorAll('.tab').forEach((t) => (t.dataset.tab === ui.page ? t.setAttribute('aria-current', 'page') : t.removeAttribute('aria-current')));
   fab.hidden = ui.page === 'data';
 
@@ -111,7 +122,18 @@ function renderDashboard() {
   ];
   const hasMoney = s.income > 0 || s.outflow > 0;
 
-  const hero = `
+  const adj = periodAdjustment(ui.month, cycle());
+  const season = S.settings.seasonal ? seasonFor(ui.month) : null;
+  const head = `
+    <header class="budget-head">
+      <div class="budget-head-text">
+        <h2 class="budget-title" data-testid="budget-title">${esc(budgetLabel(ui.month))}</h2>
+        <p class="budget-period" data-testid="budget-period">Period: ${esc(periodText(ui.month))}</p>
+        ${adj ? `<p class="budget-note">Salary day moved from ${esc(formatDate(adj.nominal, { year: false }))} to ${esc(formatDate(adj.actual, { year: false }))} (weekend)</p>` : ''}
+      </div>
+      ${season ? `<span class="season-chip" data-testid="season">${season.emoji} ${esc(season.label)}</span>` : ''}
+    </header>`;
+  const hero = head + `
     <section class="hero" aria-label="Actual remaining salary">
       <div class="eyebrow">Actual remaining salary</div>
       <div class="hero-amount num ${s.actualRemaining < 0 ? 'negative' : ''}" data-kpi="remaining">${esc(m(s.actualRemaining))}</div>
@@ -171,6 +193,10 @@ function renderDashboard() {
     </div>`;
 
   let notices = '';
+  const misfiled = store.misfiledTransactions().length;
+  if (misfiled) {
+    notices += `<button class="callout" style="margin-top:12px;width:100%;text-align:left" data-action="reassign">${icon('calendar')}<div><b>${misfiled} transaction${misfiled === 1 ? ' is' : 's are'} filed by calendar month.</b> Under your salary cycle ${misfiled === 1 ? 'it belongs' : 'they belong'} to a different budget month. Tap to review.</div></button>`;
+  }
   if (storageWarning) notices += `<div class="callout" style="margin-top:12px">${icon('alert')}<div>${esc(storageWarning)}</div></div>`;
   const last = S.settings.lastBackupAt ? new Date(S.settings.lastBackupAt) : null;
   if (S.transactions.length >= 10 && (!last || Date.now() - last.getTime() > 30 * 864e5)) {
@@ -185,7 +211,7 @@ function renderDashboard() {
     body = `
       <section class="section card empty">
         <div class="empty-art">${icon('wallet')}</div>
-        <h3>No budget for ${esc(monthLabel(ui.month))}</h3>
+        <h3>No budget for ${esc(monthLabel(ui.month))} yet</h3>
         <p>Each month has its own wallets and budgets. ${prev ? 'Start from last month’s structure, or build a fresh one.' : 'Create wallets for your income, expenses, bills, debt and savings.'}</p>
         <div class="empty-actions">
           ${prev ? `<button class="btn btn-primary" data-action="copy-month" data-from="${prev}">${icon('copy')}Copy budget from ${esc(monthLabel(prev))}</button>` : ''}
@@ -398,7 +424,7 @@ function renderDataPage() {
   ];
   const report = `
     <section class="section">
-      <div class="section-head"><h2 class="section-title">Monthly report</h2><span class="section-sub">${esc(monthLabel(ui.month))}</span></div>
+      <div class="section-head"><h2 class="section-title">Monthly report</h2><span class="section-sub">${esc(budgetLabel(ui.month))}</span></div>
       <div class="card card-pad">
         <div class="report-rows num">
           ${rows.map(([l, v]) => `<div class="rrow"><span>${l}</span><b>${esc(m(v))}</b></div>`).join('')}
@@ -410,7 +436,7 @@ function renderDataPage() {
           ${canShare ? `<button class="btn btn-accent" data-action="pdf" data-mode="share">${icon('share')}Share PDF</button>` : ''}
           <button class="btn ${canShare ? 'btn-soft' : 'btn-accent'}" data-action="pdf" data-mode="download">${icon('download')}${canShare ? 'Download' : 'Download PDF'}</button>
         </div>
-        <p class="hint">${mw.length} wallets and ${mt.length} transactions will be included.</p>
+        <p class="hint">Period ${esc(periodText(ui.month))}. ${mw.length} wallets and ${mt.length} transactions will be included.</p>
       </div>
     </section>`;
 
@@ -480,6 +506,19 @@ function renderDataPage() {
           <span class="li-main"><span class="li-title" style="display:block">Budget warning</span><span class="li-sub" style="display:block">Highlight a wallet when this much is used</span></span>
           <select id="set-warn" aria-label="Budget warning threshold">${[70, 75, 80, 85, 90, 95, 100].map((v) => `<option value="${v}" ${v === S.settings.warnAt ? 'selected' : ''}>${v}%</option>`).join('')}</select>
         </label>
+        <button class="list-item" data-action="cycle">
+          <span class="li-icon">${icon('calendar')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">Budget cycle</span><span class="li-sub" style="display:block" data-testid="cycle-summary">${esc(cycleSummary())}</span></span>
+          <span class="li-end">${icon('chevron', 'icon-sm')}</span>
+        </button>
+        <div class="list-item">
+          <span class="li-icon">${icon('sparkle')}</span>
+          <span class="li-main"><span class="li-title" style="display:block">Seasonal themes</span><span class="li-sub" style="display:block">Follow the budget month (December → Christmas)</span></span>
+          <div class="segmented" role="group" aria-label="Seasonal themes">
+            <button data-action="seasonal" data-on="1" aria-pressed="${!!S.settings.seasonal}">On</button>
+            <button data-action="seasonal" data-on="0" aria-pressed="${!S.settings.seasonal}">Off</button>
+          </div>
+        </div>
         <button class="list-item" data-action="explain">
           <span class="li-icon">${icon('info')}</span>
           <span class="li-main"><span class="li-title" style="display:block">How the numbers work</span><span class="li-sub" style="display:block">Formulas for every KPI</span></span>
@@ -563,7 +602,7 @@ function walletFormSheet({ wallet = null, category = 'expense', month = ui.month
         <label class="field"><span class="field-label" id="budget-label">Monthly budget</span>
           <div class="amount-field"><span class="cur">${esc(S.settings.currency)}</span>
           <input class="input num" name="budget" inputmode="decimal" autocomplete="off" placeholder="0" value="${wallet ? esc(toInputValue(wallet.budget)) : ''}" enterkeyhint="done"></div>
-          <p class="hint">For ${esc(monthLabel(mo))} only. Other months keep their own budgets.</p>
+          <p class="hint">For the ${esc(budgetLabel(mo))} only (${esc(periodText(mo, { short: true }))}). Other months keep their own budgets.</p>
         </label>
         <button type="submit" hidden></button>
       </form>`,
@@ -608,7 +647,7 @@ function walletDetailSheet(id) {
   openSheet({
     title: w.name,
     body: `
-      <div class="section-sub">${info.label} wallet · ${esc(monthLabel(w.month))}</div>
+      <div class="section-sub">${info.label} wallet · ${esc(budgetLabel(w.month))}</div>
       <div class="big-bar"><span style="width:${width}%;background:${st.state === 'over' ? 'var(--bad)' : catColor(w.category)}"></span></div>
       <div class="section-sub num" style="text-align:right">${st.pct == null ? 'No budget set' : `${st.pct}% ${st.outflow ? 'used' : info.usedLabel.toLowerCase()}`}</div>
       <div class="detail-stats num" style="margin-top:12px">
@@ -631,7 +670,7 @@ function walletDetailSheet(id) {
         if (txb) { e.stopPropagation(); close(); return txFormSheet({ tx: S.transactions.find((t) => t.id === txb.dataset.id) }); }
         if (!a) return;
         if (a.dataset.act === 'edit') { close(); walletFormSheet({ wallet: w }); }
-        if (a.dataset.act === 'add') { close(); txFormSheet({ preset: { walletId: w.id, type: defaultTypeFor(w.category), date: defaultDateFor(w.month) } }); }
+        if (a.dataset.act === 'add') { close(); txFormSheet({ preset: { walletId: w.id, type: defaultTypeFor(w.category), date: defaultDateFor(w.month, new Date(), cycle()) } }); }
         if (a.dataset.act === 'delete') {
           const n = txs.length;
           const ok = await confirmDialog({
@@ -662,7 +701,7 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
   const editing = !!tx;
   const st = {
     type: tx?.type ?? preset.type ?? 'expense',
-    date: tx?.date ?? preset.date ?? defaultDateFor(ui.month),
+    date: tx?.date ?? preset.date ?? defaultDateFor(ui.month, new Date(), cycle()),
     walletId: tx?.walletId ?? preset.walletId ?? null,
     toWalletId: tx?.toWalletId ?? null,
   };
@@ -685,7 +724,8 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
         </label>
         <div class="field" id="wallet-area"></div>
         <label class="field"><span class="field-label">Date</span>
-          <input class="input" type="date" name="date" value="${esc(st.date)}" required></label>
+          <input class="input" type="date" name="date" value="${esc(st.date)}" required>
+          <p class="hint" id="date-hint"></p></label>
         <label class="field"><span class="field-label">Description <span style="text-transform:none;letter-spacing:0;font-weight:400">(optional)</span></span>
           <input class="input" name="note" maxlength="140" value="${esc(tx?.note ?? '')}" placeholder="e.g. Groceries at Panda" autocomplete="off" enterkeyhint="done"></label>
         <button type="submit" hidden></button>
@@ -708,8 +748,17 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
         transfer: 'Move money between two savings wallets. Not counted as new savings.',
       };
 
+      // Budget month this transaction is filed under: an unchanged date keeps its
+      // existing month (older records); otherwise the salary cycle decides.
+      const stMonth = () => {
+        if (!isISODate(st.date)) return ui.month;
+        if (editing && st.date === tx.date) return tx.month;
+        return budgetMonthOf(st.date, cycle());
+      };
       const renderWallets = () => {
-        const mo = isISODate(st.date) ? monthOf(st.date) : ui.month;
+        const mo = stMonth();
+        const dh = el.querySelector('#date-hint');
+        if (dh) dh.textContent = isISODate(st.date) ? `Counts toward the ${budgetLabel(mo)} (${periodText(mo, { short: true })})` : '';
         const cat = TX_TYPES[st.type].category;
         const list = walletsForMonth(S.wallets, mo).filter((w) => w.category === cat).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         if (!list.some((w) => w.id === st.walletId)) st.walletId = list.length === 1 && st.type !== 'transfer' ? list[0].id : null;
@@ -718,7 +767,7 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
         hint.textContent = typeof h === 'function' ? h() : h;
         if (!list.length) {
           area.innerHTML = `<span class="field-label">Wallet</span><div class="no-wallets">There are no ${CATEGORY_INFO[cat].label.toLowerCase()} wallets in ${esc(monthLabel(mo))} yet.
-            <button type="button" class="btn btn-soft btn-sm btn-block" data-act="new-wallet">${icon('plus', 'icon-sm')}Create a ${CATEGORY_INFO[cat].single.toLowerCase()} wallet</button></div>`;
+            <button type="button" class="btn btn-soft btn-sm btn-block" data-act="new-wallet">${icon('plus', 'icon-sm')}Create ${/^[aeiou]/i.test(CATEGORY_INFO[cat].single) ? 'an' : 'a'} ${CATEGORY_INFO[cat].single.toLowerCase()} wallet</button></div>`;
           return;
         }
         const picks = (name, selected, exclude) =>
@@ -734,7 +783,7 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
             <span class="field-label" style="margin-top:14px">To wallet</span>${picks('toWalletId', st.toWalletId, st.walletId)}
             ${list.length < 2 ? `<p class="hint">You need two savings wallets in ${esc(monthLabel(mo))} to transfer. <button type="button" class="btn btn-ghost btn-sm" data-act="new-wallet">${icon('plus', 'icon-sm')}New wallet</button></p>` : ''}`;
         } else {
-          area.innerHTML = `<span class="field-label">Wallet${mo !== ui.month ? ` · ${esc(monthLabel(mo))}` : ''}</span>${picks('walletId', st.walletId)}`;
+          area.innerHTML = `<span class="field-label">Wallet${mo !== ui.month ? ` · ${esc(budgetLabel(mo))}` : ''}</span>${picks('walletId', st.walletId)}`;
         }
       };
       renderWallets();
@@ -747,9 +796,9 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
         else if (t.name === 'date') {
           const before = st.walletId ? walletById(st.walletId) : null;
           st.date = t.value;
-          if (before && isISODate(st.date) && before.month !== monthOf(st.date)) {
-            // keep the same wallet by name in the new month, if it exists
-            const same = S.wallets.find((w) => w.month === monthOf(st.date) && w.category === before.category && w.name.toLowerCase() === before.name.toLowerCase());
+          if (before && isISODate(st.date) && before.month !== stMonth()) {
+            // keep the same wallet by name in the new budget month, if it exists
+            const same = S.wallets.find((w) => w.month === stMonth() && w.category === before.category && w.name.toLowerCase() === before.name.toLowerCase());
             st.walletId = same?.id ?? null;
           }
           renderWallets();
@@ -761,7 +810,7 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
         const a = e.target.closest('[data-act]');
         if (!a) return;
         if (a.dataset.act === 'new-wallet') {
-          const mo = isISODate(st.date) ? monthOf(st.date) : ui.month;
+          const mo = stMonth();
           walletFormSheet({
             category: TX_TYPES[st.type].category,
             month: mo,
@@ -806,6 +855,7 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
           walletId: st.walletId,
           toWalletId: st.type === 'transfer' ? st.toWalletId : null,
           note: form.note.value,
+          month: stMonth(),
         };
         try {
           const saved = editing ? await store.updateTransaction(tx.id, data) : await store.addTransaction(data);
@@ -813,7 +863,7 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
           const w = walletById(saved.walletId);
           toast(editing ? 'Transaction updated' : `${TX_TYPES[saved.type].short === 'Save' ? 'Saved' : TX_TYPES[saved.type].label} of ${m(saved.amount)} recorded${w ? ` · ${w.name}` : ''}`);
           if (saved.month !== ui.month && ui.filters.scope === 'month') {
-            toast(`It was added to ${monthLabel(saved.month)}`, { type: 'info', action: 'View', onAction: () => setMonth(saved.month) });
+            toast(`It was added to the ${budgetLabel(saved.month)}`, { type: 'info', action: 'View', onAction: () => setMonth(saved.month) });
           }
         } catch (err) {
           handleError(err, form);
@@ -826,17 +876,17 @@ function txFormSheet({ tx = null, preset = {} } = {}) {
 function monthPickerSheet() {
   let year = Number(ui.month.slice(0, 4));
   const withData = new Set(monthsWithData(S.wallets, S.transactions));
-  const cur = currentMonthKey();
+  const cur = currentBudgetMonth(new Date(), cycle());
   const grid = () =>
     MONTH_SHORT.map((label, i) => {
       const key = `${year}-${String(i + 1).padStart(2, '0')}`;
       return `<button class="month-cell ${key === ui.month ? 'selected' : ''} ${key === cur ? 'current' : ''}" data-month="${key}" aria-label="${monthLabel(key)}${withData.has(key) ? ', has data' : ''}">${label}${withData.has(key) ? '<span class="has"></span>' : ''}</button>`;
     }).join('');
   openSheet({
-    title: 'Choose month',
+    title: 'Choose budget month',
     body: `<div class="year-row"><button class="icon-btn" data-y="-1" aria-label="Previous year">${icon('chevronL')}</button><b id="py">${year}</b><button class="icon-btn" data-y="1" aria-label="Next year">${icon('chevron')}</button></div>
       <div class="month-grid" id="mg">${grid()}</div>
-      <p class="hint" style="text-align:center;margin-top:12px">Months with a dot have saved budgets or transactions.</p>`,
+      <p class="hint" style="text-align:center;margin-top:12px">Each budget is named after the month it pays for${cycle().mode === 'salary' ? `: it starts on the previous month’s salary day (the ${budgetLabel(ui.month)} runs ${esc(periodText(ui.month, { short: true }))})` : ''}. A dot marks months with data.</p>`,
     footer: `<button class="btn btn-soft" data-today>${icon('calendar')}This month</button>`,
     onMount(el, close) {
       el.addEventListener('click', (e) => {
@@ -863,10 +913,115 @@ function explainSheet() {
         <div class="rrow" style="display:block"><b>Expected end-of-month balance</b><br><span>Expected income − planned expenses − planned debt − planned bills − planned savings. It uses your budgets, not your spending. For each income wallet the larger of its expected amount and what was actually received is used.</span></div>
         <div class="rrow" style="display:block"><b>Total income / Total spent</b><br><span>Income and expense transactions recorded in the selected month.</span></div>
         <div class="rrow" style="display:block"><b>Total savings · all months</b><br><span>Every savings contribution minus every withdrawal, across all months, whatever month you are viewing. Transfers between savings wallets don’t count as new savings.</span></div>
+        <div class="rrow" style="display:block"><b>Budget months &amp; salary cycle</b><br><span>A budget is named after the month you are budgeting for. Your salary on the 27th starts the next month’s budget: the December budget runs from November’s payday to December 26. If payday is a Friday or Saturday it moves to Thursday. Each transaction is counted in the budget month its date falls in.</span></div>
         <div class="rrow" style="display:block"><b>Monthly independence</b><br><span>Each month has its own wallets and budgets. A new month starts empty: past savings are never moved into it, and changing one month never changes another.</span></div>
         <div class="rrow" style="display:block"><b>Wallet balance</b><br><span>Remaining = budget − actual. It can go negative when you overspend; the card turns red.</span></div>
       </div>`,
   });
+}
+
+/* ---------------- Budget cycle & seasons ---------------- */
+
+const WEEKEND_TEXT = { previous: 'moves to Thursday if it falls on Fri/Sat', next: 'moves to Sunday if it falls on Fri/Sat', none: 'never moved' };
+function cycleSummary() {
+  const c = cycle();
+  if (c.mode === 'calendar') return 'Calendar months (1st to last day)';
+  return `Salary on the ${ordinal(c.payday)} starts next month’s budget; ${WEEKEND_TEXT[c.weekend]}`;
+}
+const ordinal = (n) => `${n}${n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th'}`;
+
+function applySeason() {
+  const root = document.documentElement;
+  if (S.settings.seasonal) root.dataset.season = seasonFor(ui.month).id;
+  else delete root.dataset.season;
+}
+
+function cycleSheet() {
+  const c = cycle();
+  const days = Array.from({ length: 22 }, (_, i) => i + 10);
+  openSheet({
+    title: 'Budget cycle',
+    body: `
+      <form id="cycle-form" novalidate>
+        <div class="field"><span class="field-label">Budget months</span>
+          <div class="pick-grid" role="radiogroup" aria-label="Budget months">
+            <label class="pick"><input type="radio" name="mode" value="salary" ${c.mode === 'salary' ? 'checked' : ''}><span>Follow my salary day</span></label>
+            <label class="pick"><input type="radio" name="mode" value="calendar" ${c.mode === 'calendar' ? 'checked' : ''}><span>Calendar months</span></label>
+          </div>
+        </div>
+        <div id="salary-fields">
+          <label class="field"><span class="field-label">Salary day</span>
+            <select name="payday">${days.map((d) => `<option value="${d}" ${d === (c.mode === 'salary' ? c.payday : 27) ? 'selected' : ''}>${ordinal(d)} of each month</option>`).join('')}</select></label>
+          <label class="field"><span class="field-label">If it falls on Friday or Saturday</span>
+            <select name="weekend">
+              <option value="previous" ${c.weekend === 'previous' || c.mode === 'calendar' ? 'selected' : ''}>Paid the Thursday before</option>
+              <option value="next" ${c.weekend === 'next' ? 'selected' : ''}>Paid the Sunday after</option>
+              <option value="none" ${c.weekend === 'none' && c.mode === 'salary' ? 'selected' : ''}>No change</option>
+            </select></label>
+        </div>
+        <div class="field"><span class="field-label">Your next budgets</span><div class="card list-card" id="cycle-preview"></div></div>
+        <p class="hint">Changing this affects new transactions. Existing ones stay where they are; if any fall into a different budget month you can move them from the dashboard.</p>
+        <button type="submit" hidden></button>
+      </form>`,
+    footer: `<button type="button" class="btn btn-soft" data-close>Cancel</button><button type="submit" form="cycle-form" class="btn btn-primary">Save</button>`,
+    onMount(el, close) {
+      const form = el.querySelector('#cycle-form');
+      const read = () => normalizeCycle(form.mode.value === 'calendar' ? { mode: 'calendar' } : { mode: 'salary', payday: Number(form.payday.value), weekend: form.weekend.value });
+      const preview = () => {
+        const cc = read();
+        el.querySelector('#salary-fields').hidden = cc.mode === 'calendar';
+        const start = currentBudgetMonth(new Date(), cc);
+        el.querySelector('#cycle-preview').innerHTML = [0, 1, 2, 3]
+          .map((i) => {
+            const mo = addMonths(start, i);
+            const adj = periodAdjustment(mo, cc);
+            return `<div class="list-item"><span class="li-main"><span class="li-title" style="display:block">${esc(budgetLabel(mo))}${i === 0 ? ' <small class="section-sub">(now)</small>' : ''}</span><span class="li-sub" style="display:block">${esc(formatPeriod(budgetPeriod(mo, cc)))}${adj ? ' · moved for the weekend' : ''}</span></span></div>`;
+          })
+          .join('');
+      };
+      form.addEventListener('change', preview);
+      preview();
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const next = read();
+        await store.updateSettings({ cycle: next });
+        close();
+        setMonth(currentBudgetMonth(new Date(), next));
+        const n = store.misfiledTransactions().length;
+        toast(n ? `Budget cycle saved. ${n} transaction${n === 1 ? '' : 's'} can be moved; see the dashboard` : 'Budget cycle saved', { duration: 3800 });
+      });
+    },
+  });
+}
+
+async function reassignFlow() {
+  const list = store.misfiledTransactions();
+  if (!list.length) return toast('Every transaction is already in its budget month', { type: 'info' });
+  const groups = new Map();
+  for (const t of list) {
+    const to = budgetMonthOf(t.date, cycle());
+    const k = `${t.month}|${to}`;
+    groups.set(k, (groups.get(k) || 0) + 1);
+  }
+  const lines = [...groups]
+    .map(([k, n]) => {
+      const [from, to] = k.split('|');
+      return `<li>${n} from the <b>${esc(budgetLabel(from))}</b> to the <b>${esc(budgetLabel(to))}</b></li>`;
+    })
+    .join('');
+  const ok = await confirmDialog({
+    title: 'Move to salary-cycle months?',
+    message: `These transactions are dated on or after a salary day, so under your budget cycle they belong to the following budget month:<ul class="steps">${lines}</ul>
+      Each one moves to the wallet with the same name in that month; missing wallets are created with a 0 budget. Amounts, dates, budgets and total savings don’t change. Export a backup first if you want a copy of the current layout.`,
+    confirmText: 'Move transactions',
+  });
+  if (!ok) return;
+  try {
+    const r = await store.reassignToCycle();
+    toast(`Moved ${r.moved} transaction${r.moved === 1 ? '' : 's'}${r.walletsCreated ? `, created ${r.walletsCreated} wallet${r.walletsCreated === 1 ? ' (set its budget)' : 's (set their budgets)'}` : ''}`, { duration: 4200 });
+  } catch (err) {
+    handleError(err);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -991,6 +1146,11 @@ document.addEventListener('click', async (e) => {
     case 'wallet': return walletDetailSheet(el.dataset.id);
     case 'edit-tx': return txFormSheet({ tx: S.transactions.find((t) => t.id === el.dataset.id) });
     case 'explain': return explainSheet();
+    case 'cycle': return cycleSheet();
+    case 'reassign': return reassignFlow();
+    case 'seasonal':
+      await store.updateSettings({ seasonal: el.dataset.on === '1' });
+      return toast(el.dataset.on === '1' ? 'Seasonal themes on' : 'Seasonal themes off');
     case 'copy-month': {
       const n = await store.copyMonth(el.dataset.from, ui.month);
       return toast(n ? `Copied ${n} wallet${n === 1 ? '' : 's'} from ${monthLabel(el.dataset.from)}. Transactions and money weren’t copied` : 'All of those wallets already exist this month', { type: n ? 'success' : 'info', duration: 3800 });
@@ -1117,6 +1277,8 @@ try {
   storageWarning = `Could not read saved data: ${e.message}`;
 }
 applyTheme();
+// Open on the budget month we are in now (after the 27th → next month's budget)
+ui.month = currentBudgetMonth(new Date(), cycle());
 ui.page = PAGES[location.hash.slice(1)] ? location.hash.slice(1) : 'dashboard';
 render({ keepScroll: false });
 
@@ -1124,10 +1286,10 @@ render({ keepScroll: false });
 navigator.storage?.persist?.().catch(() => {});
 
 // When a new month begins while the app stays open, follow it if the user was on the current month.
-let lastCurrent = currentMonthKey();
+let lastCurrent = currentBudgetMonth(new Date(), cycle());
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  const now = currentMonthKey();
+  const now = currentBudgetMonth(new Date(), cycle());
   if (now !== lastCurrent) {
     if (ui.month === lastCurrent) setMonth(now);
     lastCurrent = now;

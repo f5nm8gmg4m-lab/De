@@ -7,7 +7,6 @@ import {
   CATEGORIES,
   CATEGORY_INFO,
   TX_TYPES,
-  monthLabel,
   formatDate,
   formatMoney,
   monthSummary,
@@ -15,7 +14,11 @@ import {
   walletsForMonth,
   txForMonth,
   walletStats,
+  budgetLabel,
+  budgetPeriod,
+  formatPeriod,
 } from './calc.js';
+import { seasonFor } from './seasons.js';
 
 let loading = null;
 function loadScript(src) {
@@ -70,14 +73,15 @@ export async function buildMonthlyReport({ month, wallets, transactions, setting
   const byId = new Map(wallets.map((w) => [w.id, w]));
 
   const doc = new jsPDF({ unit: 'mm', format: 'a4', compress: true });
-  doc.setProperties({ title: `Budget report — ${monthLabel(month)}`, subject: 'Monthly budget report', creator: 'Ledger' });
+  doc.setProperties({ title: `${budgetLabel(month)} report`, subject: 'Monthly budget report', creator: 'Ledger' });
   const W = doc.internal.pageSize.getWidth();
   const M = 14;
 
   // ---- Header band
   doc.setFillColor(...C.green);
   doc.rect(0, 0, W, 38, 'F');
-  doc.setFillColor(...C.orange);
+  // Accent stripe follows the budget month's season (December → Christmas red)
+  doc.setFillColor(...(settings.seasonal !== false ? seasonFor(month).pdfAccent : C.orange));
   doc.rect(0, 38, W, 1.4, 'F');
   doc.setTextColor(...C.cream);
   doc.setFont('helvetica', 'normal');
@@ -85,7 +89,10 @@ export async function buildMonthlyReport({ month, wallets, transactions, setting
   doc.text('MONTHLY BUDGET REPORT', M, 14, { charSpace: 0.6 });
   doc.setFont('times', 'bold');
   doc.setFontSize(26);
-  doc.text(monthLabel(month), M, 27);
+  doc.text(budgetLabel(month), M, 25);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text(`Period: ${formatPeriod(budgetPeriod(month, settings.cycle))}`, M, 32);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   const now = new Date();
@@ -184,6 +191,7 @@ export async function buildMonthlyReport({ month, wallets, transactions, setting
   section('Wallets', `${mw.length} wallet${mw.length === 1 ? '' : 's'}`);
   const walletRows = [];
   const catRowIdx = new Map();
+  const rowCat = []; // category of every row, so only spending wallets turn red when negative
   for (const cat of CATEGORIES) {
     const list = mw.filter((w) => w.category === cat).sort((a, b) => a.name.localeCompare(b.name));
     if (!list.length) continue;
@@ -191,8 +199,10 @@ export async function buildMonthlyReport({ month, wallets, transactions, setting
     const tb = stats.reduce((a, x) => a + x.budget, 0);
     const tu = stats.reduce((a, x) => a + x.used, 0);
     catRowIdx.set(walletRows.length, cat);
+    rowCat.push(cat);
     walletRows.push([CATEGORY_INFO[cat].label, money(tb), money(tu), money(tb - tu), tb > 0 ? `${Math.round((tu / tb) * 100)}%` : '—']);
     for (const st of stats) {
+      rowCat.push(cat);
       walletRows.push([
         `   ${st.wallet.name}${st.state === 'over' ? '  (over budget)' : ''}`,
         money(st.budget),
@@ -217,7 +227,7 @@ export async function buildMonthlyReport({ month, wallets, transactions, setting
           d.cell.styles.fontStyle = 'bold';
           d.cell.styles.fillColor = [236, 229, 212];
           if (d.column.index === 0) d.cell.styles.textColor = C.cat[cat];
-        } else if (d.column.index === 3 && String(d.cell.raw).startsWith('-')) {
+        } else if (d.column.index === 3 && String(d.cell.raw).startsWith('-') && CATEGORY_INFO[rowCat[d.row.index]]?.outflow) {
           d.cell.styles.textColor = C.bad;
           d.cell.styles.fontStyle = 'bold';
         }
@@ -281,7 +291,7 @@ export async function buildMonthlyReport({ month, wallets, transactions, setting
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
     doc.setTextColor(...C.muted);
-    doc.text(`Ledger · ${monthLabel(month)} budget report`, M, H - 6.5);
+    doc.text(`Ledger · ${budgetLabel(month)} report`, M, H - 6.5);
     doc.text(`Page ${p} of ${pages}`, W - M, H - 6.5, { align: 'right' });
   }
 
@@ -289,5 +299,6 @@ export async function buildMonthlyReport({ month, wallets, transactions, setting
 }
 
 export function reportFilename(month) {
+  // Named after the budget month (e.g. December budget, even if it began in November)
   return `budget-report-${month}.pdf`;
 }

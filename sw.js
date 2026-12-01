@@ -5,7 +5,7 @@
  * changed files; the app then shows "A new version is available → Update".
  * Your budget data lives in IndexedDB, not in this cache, so updates never touch it.
  */
-const CACHE_VERSION = 'ledger-v1';
+const CACHE_VERSION = 'ledger-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -16,6 +16,7 @@ const ASSETS = [
   './js/charts.js',
   './js/db.js',
   './js/pdf.js',
+  './js/seasons.js',
   './js/store.js',
   './js/ui.js',
   './vendor/jspdf.umd.min.js',

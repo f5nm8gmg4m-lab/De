@@ -157,10 +157,107 @@ export function formatDate(iso, { year = true, weekday = true } = {}) {
   const wd = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dt.getDay()];
   return `${weekday ? wd + ', ' : ''}${d} ${MONTH_SHORT[m - 1]}${year ? ' ' + y : ''}`;
 }
-/** Sensible default date for a new transaction in `month`: today if it is that month, else the 1st. */
-export function defaultDateFor(month, now = new Date()) {
+/* ------------------------------------------------------------------ */
+/* Budget cycles (salary periods)                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A budget month is named after the month you budget FOR. With a salary
+ * cycle (default: payday on the 27th) the "December 2026" budget starts on
+ * November's payday and ends the day before December's payday:
+ *     December budget = 27 Nov → 26 Dec,  January budget = 27 Dec → 26 Jan …
+ * If payday falls on the weekend (Friday or Saturday in Saudi Arabia) it is
+ * moved to the previous working day (Thursday) by default, so the cycle
+ * starts that day. `mode: 'calendar'` gives plain 1st → last-day months.
+ */
+export const DEFAULT_CYCLE = { mode: 'salary', payday: 27, weekend: 'previous' };
+export const CALENDAR_CYCLE = { mode: 'calendar', payday: 1, weekend: 'none' };
+const WEEKEND_DAYS = [5, 6]; // Friday, Saturday
+
+function parseISO(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(y, m - 1, d, 12); // noon: no DST edge cases
+}
+function toISO(dt) {
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+}
+export function addDays(iso, n) {
+  const dt = parseISO(iso);
+  dt.setDate(dt.getDate() + n);
+  return toISO(dt);
+}
+export function normalizeCycle(c) {
+  if (!c || c.mode === 'calendar') return c?.mode === 'calendar' ? { ...CALENDAR_CYCLE } : { ...DEFAULT_CYCLE };
+  const payday = Number.isInteger(c.payday) && c.payday >= 10 && c.payday <= 31 ? c.payday : DEFAULT_CYCLE.payday;
+  const weekend = ['previous', 'next', 'none'].includes(c.weekend) ? c.weekend : DEFAULT_CYCLE.weekend;
+  return { mode: 'salary', payday, weekend };
+}
+
+/** Nominal payday in calendar month `key` (clamped to the month's length). */
+export function nominalPayday(key, cycle = DEFAULT_CYCLE) {
+  const c = normalizeCycle(cycle);
+  return `${key}-${pad(Math.min(c.payday, daysInMonth(key)))}`;
+}
+/** Actual payday in calendar month `key`, after the weekend adjustment. */
+export function paydayDate(key, cycle = DEFAULT_CYCLE) {
+  const c = normalizeCycle(cycle);
+  const nominal = nominalPayday(key, c);
+  const dow = parseISO(nominal).getDay();
+  if (c.weekend === 'none' || !WEEKEND_DAYS.includes(dow)) return nominal;
+  // previous: Fri → Thu (−1), Sat → Thu (−2).  next: Fri → Sun (+2), Sat → Sun (+1)
+  if (c.weekend === 'previous') return addDays(nominal, dow === 5 ? -1 : -2);
+  return addDays(nominal, dow === 5 ? 2 : 1);
+}
+
+/** The budget month ('YYYY-MM') a date belongs to. */
+export function budgetMonthOf(date, cycle = DEFAULT_CYCLE) {
+  const c = normalizeCycle(cycle);
+  const m = monthOf(date);
+  if (c.mode === 'calendar') return m;
+  return date >= paydayDate(m, c) ? addMonths(m, 1) : m;
+}
+/** First and last date of a budget month. */
+export function budgetPeriod(month, cycle = DEFAULT_CYCLE) {
+  const c = normalizeCycle(cycle);
+  if (c.mode === 'calendar') return { start: `${month}-01`, end: `${month}-${pad(daysInMonth(month))}` };
+  return { start: paydayDate(addMonths(month, -1), c), end: addDays(paydayDate(month, c), -1) };
+}
+/** Info about how this budget's start date was moved for the weekend, or null. */
+export function periodAdjustment(month, cycle = DEFAULT_CYCLE) {
+  const c = normalizeCycle(cycle);
+  if (c.mode === 'calendar') return null;
+  const prev = addMonths(month, -1);
+  const nominal = nominalPayday(prev, c);
+  const actual = paydayDate(prev, c);
+  return nominal === actual ? null : { nominal, actual };
+}
+export function currentBudgetMonth(now = new Date(), cycle = DEFAULT_CYCLE) {
+  return budgetMonthOf(todayISO(now), cycle);
+}
+export function budgetLabel(month, short = false) {
+  return `${monthLabel(month, short)} Budget`;
+}
+const MONTH_FULL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/** "November 27 – December 26, 2026" (years shown on both sides when they differ). */
+export function formatPeriod({ start, end }, { short = false } = {}) {
+  const names = short ? MONTH_SHORT : MONTH_FULL;
+  const [y1, m1, d1] = start.split('-').map(Number);
+  const [y2, m2, d2] = end.split('-').map(Number);
+  const a = `${names[m1 - 1]} ${d1}`;
+  const b = `${names[m2 - 1]} ${d2}`;
+  return y1 === y2 ? `${a} – ${b}, ${y2}` : `${a}, ${y1} – ${b}, ${y2}`;
+}
+/** A transaction may be filed under its calendar month or the following (salary-cycle) month. */
+export function isAllowedTxMonth(month, date) {
+  const m = monthOf(date);
+  return month === m || month === addMonths(m, 1);
+}
+
+/** Default date for a new transaction in budget `month`: today if inside the period, else its first day. */
+export function defaultDateFor(month, now = new Date(), cycle = DEFAULT_CYCLE) {
   const today = todayISO(now);
-  return monthOf(today) === month ? today : `${month}-01`;
+  const { start, end } = budgetPeriod(month, cycle);
+  return today >= start && today <= end ? today : start;
 }
 
 /* ------------------------------------------------------------------ */
@@ -394,14 +491,14 @@ export function validateTransaction(t, wallets, transactions = []) {
   if (!Number.isInteger(t.amount) || t.amount <= 0) return 'Enter an amount greater than zero.';
   if (t.amount > MAX_AMOUNT) return 'Amount is too large.';
   if (!isISODate(t.date)) return 'Choose a valid date.';
-  if (t.month !== monthOf(t.date)) return 'Date and month do not match.';
+  if (!isMonthKey(t.month) || !isAllowedTxMonth(t.month, t.date)) return 'Date and budget month do not match.';
   const w = wallets.find((x) => x.id === t.walletId);
   if (!w) return t.type === 'transfer' ? 'Choose the wallet to move money from.' : 'Choose a wallet.';
   if (w.category !== type.category) {
     const word = CATEGORY_INFO[type.category].single.toLowerCase();
     return `“${w.name}” is not ${/^[aeiou]/.test(word) ? 'an' : 'a'} ${word} wallet.`;
   }
-  if (w.month !== t.month) return `“${w.name}” belongs to ${monthLabel(w.month)}. Pick a wallet from ${monthLabel(t.month)}.`;
+  if (w.month !== t.month) return `“${w.name}” belongs to the ${budgetLabel(w.month)}. Pick a wallet from the ${budgetLabel(t.month)}.`;
   if (t.type === 'transfer') {
     const to = wallets.find((x) => x.id === t.toWalletId);
     if (!to) return 'Choose the wallet to move money to.';

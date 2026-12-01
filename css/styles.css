@@ -50,7 +50,7 @@
   --shadow-lg: 0 18px 48px -12px rgba(20, 30, 22, .35);
   --radius: 20px;
   --radius-sm: 14px;
-  --appbar-h: 108px;
+  --appbar-h: 116px;
   --tabbar-h: 64px;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -135,9 +135,12 @@ button:disabled { cursor: default; opacity: .5; }
 .appbar-spacer { display: none; }
 
 .month-switch { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; background: rgba(255, 255, 255, .07); border-radius: 16px; padding: 4px; }
-.ms-btn { width: 44px; height: 40px; display: grid; place-items: center; border-radius: 12px; color: var(--green-ink); transition: background .2s; }
+.ms-btn { width: 44px; height: 48px; display: grid; place-items: center; border-radius: 12px; color: var(--green-ink); transition: background .2s; }
 .ms-btn:active { background: rgba(255, 255, 255, .12); }
-.ms-label { flex: 1; height: 40px; display: flex; align-items: center; justify-content: center; gap: 6px; border-radius: 12px; font-family: var(--font-display); font-size: 19px; font-weight: 600; color: var(--green-ink); }
+.ms-label { flex: 1; min-height: 48px; display: flex; align-items: center; justify-content: center; border-radius: 12px; color: var(--green-ink); }
+.ms-text { display: flex; flex-direction: column; align-items: center; line-height: 1.15; }
+.ms-month { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-display); font-size: 19px; font-weight: 600; }
+.ms-period { font-family: var(--font-ui); font-size: 11.5px; font-weight: 500; opacity: .72; margin-top: 2px; letter-spacing: .01em; }
 .ms-label:active { background: rgba(255, 255, 255, .1); }
 .ms-label .icon { opacity: .7; }
 
@@ -480,6 +483,48 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; display: 
 /* Confirm dialog */
 .confirm-msg { color: var(--ink-2); margin: 0 0 4px; }
 .confirm-input { margin-top: 12px; }
+
+/* ---------------- Budget header & seasons ---------------- */
+.budget-head { display: flex; align-items: flex-start; gap: 10px; margin: 2px 4px 12px; }
+.budget-head-text { flex: 1; min-width: 0; }
+.budget-title { margin: 0; font-family: var(--font-display); font-size: 23px; font-weight: 600; letter-spacing: -.015em; line-height: 1.15; }
+.budget-period { margin: 3px 0 0; font-size: 13.5px; color: var(--ink-2); }
+.budget-note { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+.season-chip { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px; border-radius: 999px; font-size: 12.5px; font-weight: 600; background: var(--season-soft, var(--accent-soft)); color: var(--season-ink, var(--accent)); border: 1px solid color-mix(in srgb, var(--season-ink, var(--accent)) 25%, transparent); animation: page-in .4s var(--ease); }
+
+#salary-fields .field:first-child { margin-top: 16px; }
+
+/* Seasons follow the BUDGET month (html[data-season]); decoration only. */
+:root[data-season="christmas"] { --accent: #b23a2f; --accent-2: #c9483c; --accent-soft: #f4dcd6; --season-ink: #a3322a; --season-soft: #f4dcd6; }
+:root[data-theme="dark"][data-season="christmas"] { --accent: #d9574a; --accent-2: #e46a5d; --accent-soft: #3b1f1b; --season-ink: #f09084; --season-soft: #3b1f1b; }
+:root[data-season="christmas"] .hero { background: linear-gradient(160deg, #26503d, #163025); }
+:root[data-season="christmas"] .hero::before { content: ''; position: absolute; left: 0; right: 0; top: 0; height: 5px; background: repeating-linear-gradient(90deg, #c9483c 0 18px, #e2b45a 18px 24px); opacity: .9; }
+:root[data-season="christmas"] .hero::after, :root[data-season="christmas"] .appbar::after {
+  background:
+    radial-gradient(circle, rgba(255, 255, 255, .55) 1.3px, transparent 1.8px) 0 0 / 26px 26px,
+    radial-gradient(circle, rgba(255, 255, 255, .3) 1px, transparent 1.5px) 13px 13px / 26px 26px;
+  border-radius: 0; inset: 0; width: auto; height: auto;
+  -webkit-mask-image: linear-gradient(160deg, transparent 35%, #000 100%); mask-image: linear-gradient(160deg, transparent 35%, #000 100%);
+}
+:root[data-season="christmas"] .appbar { position: sticky; overflow: hidden; }
+:root[data-season="christmas"] .appbar::after { content: ''; position: absolute; pointer-events: none; opacity: .45; }
+:root[data-season="christmas"] .fab { box-shadow: 0 10px 24px -6px rgba(178, 58, 47, .55), 0 2px 4px rgba(0, 0, 0, .1); }
+
+:root[data-season="winter"] { --season-ink: #3f708c; --season-soft: #dce8ee; }
+:root[data-theme="dark"][data-season="winter"] { --season-ink: #8fbbd4; --season-soft: #1c2c35; }
+:root[data-season="winter"] .hero { background: linear-gradient(160deg, #2d4f56, #1b3336); }
+:root[data-season="winter"] .hero::after { background: radial-gradient(circle, rgba(220, 238, 248, .35) 1.2px, transparent 1.7px) 0 0 / 20px 20px; border-radius: 0; inset: 0; width: auto; height: auto; -webkit-mask-image: linear-gradient(200deg, #000, transparent 60%); mask-image: linear-gradient(200deg, #000, transparent 60%); }
+
+:root[data-season="spring"] { --season-ink: #a8506c; --season-soft: #f6e0e6; }
+:root[data-theme="dark"][data-season="spring"] { --season-ink: #e39ab1; --season-soft: #3a2329; }
+:root[data-season="spring"] .hero { background: linear-gradient(160deg, #35593f, #20402c); }
+:root[data-season="spring"] .hero::after { background: radial-gradient(ellipse 5px 3px, rgba(243, 176, 196, .55) 60%, transparent 70%) 0 0 / 34px 30px, radial-gradient(ellipse 3px 5px, rgba(255, 220, 230, .4) 60%, transparent 70%) 17px 15px / 34px 30px; border-radius: 0; inset: 0; width: auto; height: auto; -webkit-mask-image: linear-gradient(200deg, #000, transparent 55%); mask-image: linear-gradient(200deg, #000, transparent 55%); }
+
+:root[data-season="summer"] { --season-ink: #a8731a; --season-soft: #f6ead0; }
+:root[data-theme="dark"][data-season="summer"] { --season-ink: #e6b85a; --season-soft: #3a301b; }
+:root[data-season="summer"] .hero::after { background: repeating-conic-gradient(from 0deg, rgba(232, 180, 70, .22) 0 6deg, transparent 6deg 18deg); -webkit-mask-image: radial-gradient(circle, #000 25%, transparent 70%); mask-image: radial-gradient(circle, #000 25%, transparent 70%); width: 260px; height: 260px; right: -90px; top: -90px; }
+
+:root[data-season="autumn"] { --season-ink: #b3591f; --season-soft: #f6e2d0; }
 
 /* ---------------- Toasts ---------------- */
 .toasts { position: fixed; left: 0; right: 0; top: calc(var(--safe-top) + 10px); z-index: 80; display: grid; justify-items: center; gap: 8px; pointer-events: none; padding: 0 16px; }

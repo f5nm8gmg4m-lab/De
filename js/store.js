@@ -18,6 +18,10 @@ import {
   validateWallet,
   STARTER_WALLETS,
   MAX_AMOUNT,
+  DEFAULT_CYCLE,
+  budgetMonthOf,
+  isAllowedTxMonth,
+  normalizeCycle,
 } from './calc.js';
 
 export const BACKUP_APP_ID = 'monthly-budget-tracker';
@@ -29,6 +33,8 @@ export const DEFAULT_SETTINGS = {
   theme: 'system', // 'system' | 'light' | 'dark'
   warnAt: 80, // % of budget at which a wallet card turns amber
   lastBackupAt: null,
+  cycle: { ...DEFAULT_CYCLE }, // budget months follow the salary cycle (payday 27th → next month's budget)
+  seasonal: true, // seasonal look follows the budget month (December → Christmas)
 };
 
 export const CURRENCIES = [
@@ -65,6 +71,7 @@ export function createStore(db) {
     state.wallets = wallets;
     state.transactions = transactions;
     state.settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+    state.settings.cycle = normalizeCycle(state.settings.cycle);
     state.ready = true;
     emit();
     return state;
@@ -150,6 +157,17 @@ export function createStore(db) {
 
   /* ---------------- Transactions ---------------- */
 
+  /**
+   * The budget month a transaction is filed under: given explicitly, kept when
+   * the date did not change (so older records stay where they are), otherwise
+   * derived from the date with the salary cycle.
+   */
+  function txMonth(input, existing, date) {
+    if (input.month) return input.month;
+    if (existing && existing.date === date && existing.month) return existing.month;
+    return typeof date === 'string' ? budgetMonthOf(date, state.settings.cycle) : null;
+  }
+
   function buildTx(input, existing) {
     const date = input.date ?? existing?.date;
     const type = input.type ?? existing?.type;
@@ -158,7 +176,7 @@ export function createStore(db) {
       type,
       amount: input.amount ?? existing?.amount,
       date,
-      month: monthOf(date),
+      month: txMonth(input, existing, date),
       walletId: input.walletId ?? existing?.walletId,
       toWalletId: type === 'transfer' ? (input.toWalletId ?? existing?.toWalletId ?? null) : null,
       note: String(input.note ?? existing?.note ?? '').trim(),
@@ -193,6 +211,57 @@ export function createStore(db) {
     await db.delete({ transactions: [id] });
     state.transactions = state.transactions.filter((t) => t.id !== id);
     emit();
+  }
+
+  /* ---------------- Salary-cycle reassignment ---------------- */
+
+  /** Transactions whose stored budget month differs from what the current cycle says. */
+  function misfiledTransactions() {
+    return state.transactions.filter((t) => t.month !== budgetMonthOf(t.date, state.settings.cycle));
+  }
+
+  /**
+   * Move misfiled transactions to their salary-cycle budget month. Each goes to
+   * the wallet with the same category + name in that month; if none exists it
+   * is created with a 0 budget (budgets of existing wallets are never changed).
+   * Everything is written in one atomic database transaction.
+   */
+  async function reassignToCycle() {
+    const list = misfiledTransactions();
+    if (!list.length) return { moved: 0, walletsCreated: 0 };
+    const wallets = [...state.wallets];
+    const created = [];
+    const findOrCreate = (src, month) => {
+      const key = (w) => `${w.month}|${w.category}|${w.name.trim().toLowerCase()}`;
+      const want = `${month}|${src.category}|${src.name.trim().toLowerCase()}`;
+      let w = wallets.find((x) => key(x) === want);
+      if (!w) {
+        w = buildWallet({ month, category: src.category, name: src.name, budget: 0 });
+        wallets.push(w);
+        created.push(w);
+      }
+      return w;
+    };
+    const updated = [];
+    for (const t of list) {
+      const month = budgetMonthOf(t.date, state.settings.cycle);
+      const from = wallets.find((w) => w.id === t.walletId);
+      const to = t.toWalletId ? wallets.find((w) => w.id === t.toWalletId) : null;
+      if (!from) continue;
+      updated.push({
+        ...t,
+        month,
+        walletId: findOrCreate(from, month).id,
+        toWalletId: to ? findOrCreate(to, month).id : t.toWalletId ?? null,
+        updatedAt: nowISO(),
+      });
+    }
+    await db.putAll({ wallets: created, transactions: updated });
+    const byId = new Map(updated.map((t) => [t.id, t]));
+    state.wallets = wallets;
+    state.transactions = state.transactions.map((t) => byId.get(t.id) ?? t);
+    emit();
+    return { moved: updated.length, walletsCreated: created.length };
   }
 
   /* ---------------- Settings ---------------- */
@@ -241,6 +310,8 @@ export function createStore(db) {
     state,
     subscribe: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
     load,
+    misfiledTransactions,
+    reassignToCycle,
     addWallet,
     updateWallet,
     deleteWallet,
@@ -300,13 +371,17 @@ export function parseBackup(obj) {
       type: raw?.type,
       amount: Number.isFinite(raw?.amount) ? Math.round(raw.amount) : NaN,
       date: raw?.date,
-      month: typeof raw?.date === 'string' ? monthOf(raw.date) : null,
+      month: null, // set below
       walletId: raw?.walletId,
       toWalletId: raw?.type === 'transfer' ? (raw?.toWalletId ?? null) : null,
       note: String(raw?.note ?? '').slice(0, 140),
       createdAt: typeof raw?.createdAt === 'string' ? raw.createdAt : nowISO(),
       updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : nowISO(),
     };
+    if (isISODate(t.date)) {
+      // Keep the budget month stored in the backup; older backups without one use the calendar month.
+      t.month = typeof raw?.month === 'string' && isMonthKey(raw.month) && isAllowedTxMonth(raw.month, t.date) ? raw.month : monthOf(t.date);
+    }
     const w = byId.get(t.walletId);
     const to = t.type === 'transfer' ? byId.get(t.toWalletId) : null;
     const valid =
@@ -332,5 +407,7 @@ export function parseBackup(obj) {
   if (typeof s.currency === 'string' && /^[A-Z]{3}$/.test(s.currency)) settings.currency = s.currency;
   if (['system', 'light', 'dark'].includes(s.theme)) settings.theme = s.theme;
   if (Number.isFinite(s.warnAt) && s.warnAt >= 50 && s.warnAt <= 100) settings.warnAt = Math.round(s.warnAt);
+  if (s.cycle && typeof s.cycle === 'object') settings.cycle = normalizeCycle(s.cycle);
+  if (typeof s.seasonal === 'boolean') settings.seasonal = s.seasonal;
   return { wallets, transactions, settings, skipped };
 }

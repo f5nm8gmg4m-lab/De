@@ -13,6 +13,14 @@ import {
   defaultDateFor,
   isISODate,
   trend,
+  CALENDAR_CYCLE,
+  DEFAULT_CYCLE,
+  budgetMonthOf,
+  budgetPeriod,
+  budgetLabel,
+  formatPeriod,
+  paydayDate,
+  currentBudgetMonth,
 } from '../js/calc.js';
 import { createStore, parseBackup, ValidationError } from '../js/store.js';
 import { memoryAdapter } from '../js/db.js';
@@ -65,7 +73,7 @@ test('Scenario D: switching months never changes January', async () => {
   const s = await freshStore();
   const salJan = await s.addWallet({ month: '2026-01', category: 'income', name: 'Salary', budget: SAR(5600) });
   const foodJan = await s.addWallet({ month: '2026-01', category: 'expense', name: 'Food', budget: SAR(1200) });
-  await s.addTransaction({ type: 'income', amount: SAR(5600), date: '2026-01-27', walletId: salJan.id });
+  await s.addTransaction({ type: 'income', amount: SAR(5600), date: '2026-01-20', walletId: salJan.id });
   await s.addTransaction({ type: 'expense', amount: SAR(1000), date: '2026-01-12', walletId: foodJan.id });
   const before = monthSummary('2026-01', s.state.wallets, s.state.transactions);
 
@@ -95,8 +103,8 @@ test('Spec example: 3,000 + 2,000 saved, 500 withdrawn in March → 4,500', asyn
   const s = await freshStore();
   const w = {};
   for (const m of ['01', '02', '03']) w[m] = await s.addWallet({ month: `2026-${m}`, category: 'savings', name: 'Fund', budget: 0 });
-  await s.addTransaction({ type: 'saving', amount: SAR(3000), date: '2026-01-31', walletId: w['01'].id });
-  await s.addTransaction({ type: 'saving', amount: SAR(2000), date: '2026-02-28', walletId: w['02'].id });
+  await s.addTransaction({ type: 'saving', amount: SAR(3000), date: '2026-01-20', walletId: w['01'].id });
+  await s.addTransaction({ type: 'saving', amount: SAR(2000), date: '2026-02-20', walletId: w['02'].id });
   await s.addTransaction({ type: 'withdrawal', amount: SAR(500), date: '2026-03-15', walletId: w['03'].id });
   assert.equal(cumulativeSavings(s.state.transactions), SAR(4500));
   // Withdrawal returns money to March's available balance
@@ -147,7 +155,7 @@ test('Actual remaining and expected balance use the right formulas, no double co
 test('Expected income uses actual when more was received than planned', async () => {
   const s = await freshStore();
   const sal = await s.addWallet({ month: '2026-05', category: 'income', name: 'Salary', budget: SAR(5000) });
-  await s.addTransaction({ type: 'income', amount: SAR(5600), date: '2026-05-27', walletId: sal.id });
+  await s.addTransaction({ type: 'income', amount: SAR(5600), date: '2026-05-20', walletId: sal.id });
   assert.equal(monthSummary('2026-05', s.state.wallets, s.state.transactions).expectedBalance, SAR(5600));
 });
 
@@ -183,7 +191,7 @@ test('Validation: wrong wallet category, wallet of other month, over-withdrawal,
   const food = await s.addWallet({ month: '2026-09', category: 'expense', name: 'Food', budget: 0 });
   const sv = await s.addWallet({ month: '2026-09', category: 'savings', name: 'Fund', budget: 0 });
   await assert.rejects(s.addTransaction({ type: 'income', amount: 100, date: '2026-09-01', walletId: food.id }), /not an income wallet/);
-  await assert.rejects(s.addTransaction({ type: 'expense', amount: 100, date: '2026-10-01', walletId: food.id }), /belongs to September 2026/);
+  await assert.rejects(s.addTransaction({ type: 'expense', amount: 100, date: '2026-10-01', walletId: food.id }), /belongs to the September 2026 Budget/);
   await assert.rejects(s.addTransaction({ type: 'expense', amount: 0, date: '2026-09-01', walletId: food.id }), /greater than zero/);
   await assert.rejects(s.addTransaction({ type: 'withdrawal', amount: 100, date: '2026-09-01', walletId: sv.id }), /at most/);
   await assert.rejects(s.addWallet({ month: '2026-09', category: 'expense', name: ' food ', budget: 0 }), /already exists/);
@@ -265,10 +273,121 @@ test('Month helpers', () => {
   assert.equal(addMonths('2026-01', -1), '2025-12');
   assert.equal(addMonths('2026-03', -14), '2025-01');
   assert.equal(previousBudgetMonth([{ month: '2025-11' }, { month: '2026-01' }, { month: '2026-04' }], '2026-03'), '2026-01');
-  assert.equal(defaultDateFor('2026-11', new Date(2026, 10, 28)), '2026-11-28');
-  assert.equal(defaultDateFor('2026-02', new Date(2026, 10, 28)), '2026-02-01');
+  assert.equal(defaultDateFor('2026-11', new Date(2026, 10, 20), CALENDAR_CYCLE), '2026-11-20');
+  assert.equal(defaultDateFor('2026-02', new Date(2026, 10, 28), CALENDAR_CYCLE), '2026-02-01');
+  // Salary cycle: on 1 Dec 2026 we are inside the December budget; an old month defaults to its first day
+  assert.equal(defaultDateFor('2026-12', new Date(2026, 11, 1)), '2026-12-01');
+  assert.equal(defaultDateFor('2027-01', new Date(2026, 11, 1)), '2026-12-27');
   assert.ok(isISODate('2028-02-29'));
   assert.ok(!isISODate('2026-02-29'));
   const tr = trend([], [], '2026-02', 3);
   assert.deepEqual(tr.map((r) => r.month), ['2025-12', '2026-01', '2026-02']);
+});
+
+/* ---------------- Salary-cycle budget months ---------------- */
+
+test('Budget months are named after the month budgeted FOR (payday 27th)', () => {
+  const noAdj = { mode: 'salary', payday: 27, weekend: 'none' };
+  // The user's examples, without the weekend rule
+  assert.deepEqual(budgetPeriod('2026-12', noAdj), { start: '2026-11-27', end: '2026-12-26' });
+  assert.deepEqual(budgetPeriod('2027-01', noAdj), { start: '2026-12-27', end: '2027-01-26' });
+  assert.deepEqual(budgetPeriod('2027-02', noAdj), { start: '2027-01-27', end: '2027-02-26' });
+  assert.deepEqual(budgetPeriod('2027-03', noAdj), { start: '2027-02-27', end: '2027-03-26' });
+  assert.equal(formatPeriod(budgetPeriod('2026-12', noAdj)), 'November 27 – December 26, 2026');
+  assert.equal(formatPeriod(budgetPeriod('2027-01', noAdj)), 'December 27, 2026 – January 26, 2027');
+  assert.equal(budgetLabel('2026-12'), 'December 2026 Budget');
+  // A salary received on 27 Nov plans December — never "November"
+  assert.equal(budgetMonthOf('2026-11-27', noAdj), '2026-12');
+  assert.equal(budgetMonthOf('2026-11-26', noAdj), '2026-11');
+  assert.equal(budgetMonthOf('2026-12-26', noAdj), '2026-12');
+  assert.equal(budgetMonthOf('2026-12-27', noAdj), '2027-01');
+  assert.equal(budgetMonthOf('2026-12-31', noAdj), '2027-01');
+});
+
+test('Payday on Friday/Saturday moves to the previous working day (Thursday) by default', () => {
+  // 27 Nov 2026 is a Friday → Thursday 26 Nov; 27 Feb 2027 is a Saturday → Thursday 25 Feb
+  assert.equal(paydayDate('2026-11'), '2026-11-26');
+  assert.equal(paydayDate('2027-02'), '2027-02-25');
+  assert.equal(paydayDate('2026-12'), '2026-12-27'); // Sunday: no change
+  assert.deepEqual(budgetPeriod('2026-12'), { start: '2026-11-26', end: '2026-12-26' });
+  assert.deepEqual(budgetPeriod('2027-03'), { start: '2027-02-25', end: '2027-03-24' }); // 27 Mar 2027 is Saturday → 25 Mar
+  assert.equal(budgetMonthOf('2026-11-26'), '2026-12');
+  // "Next working day" option: Friday → Sunday
+  assert.equal(paydayDate('2026-11', { mode: 'salary', payday: 27, weekend: 'next' }), '2026-11-29');
+  // Today (1 Dec 2026) is in the December budget
+  assert.equal(currentBudgetMonth(new Date(2026, 11, 1)), '2026-12');
+  assert.equal(currentBudgetMonth(new Date(2026, 10, 27)), '2026-12');
+  // Calendar mode keeps plain months
+  assert.equal(budgetMonthOf('2026-11-28', CALENDAR_CYCLE), '2026-11');
+  assert.deepEqual(budgetPeriod('2026-02', CALENDAR_CYCLE), { start: '2026-02-01', end: '2026-02-28' });
+  // Periods chain with no gaps or overlaps for two years
+  let m = '2026-01';
+  for (let i = 0; i < 24; i++) {
+    const next = addMonths(m, 1);
+    const end = budgetPeriod(m, DEFAULT_CYCLE).end;
+    const start = budgetPeriod(next, DEFAULT_CYCLE).start;
+    const d = new Date(end + 'T12:00'); d.setDate(d.getDate() + 1);
+    assert.equal(d.toISOString().slice(0, 10), start, `gap between ${m} and ${next}`);
+    m = next;
+  }
+});
+
+test('Transactions are filed in the budget month of their date', async () => {
+  const s = await freshStore();
+  const dec = await s.addWallet({ month: '2026-12', category: 'income', name: 'Salary', budget: SAR(5600) });
+  const food = await s.addWallet({ month: '2026-12', category: 'expense', name: 'Food', budget: SAR(500) });
+  const t = await s.addTransaction({ type: 'income', amount: SAR(5600), date: '2026-11-26', walletId: dec.id });
+  assert.equal(t.month, '2026-12');
+  await s.addTransaction({ type: 'expense', amount: SAR(40), date: '2026-12-20', walletId: food.id });
+  // 27 Dec belongs to the January budget, so a December wallet is rejected
+  await assert.rejects(s.addTransaction({ type: 'expense', amount: SAR(10), date: '2026-12-27', walletId: food.id }), /January 2027 Budget/);
+  const sum = monthSummary('2026-12', s.state.wallets, s.state.transactions);
+  assert.equal(sum.income, SAR(5600));
+  assert.equal(sum.actualRemaining, SAR(5560));
+  assert.equal(monthSummary('2026-11', s.state.wallets, s.state.transactions).income, 0);
+});
+
+test('Older calendar-month records are preserved, and can be moved to their cycle month', async () => {
+  // Data saved before salary cycles: a 28 Nov transaction filed under November.
+  const adapter = memoryAdapter({
+    wallets: [
+      { id: 'w1', month: '2026-11', category: 'expense', name: 'Food', budget: 50000, createdAt: 'a', updatedAt: 'a' },
+      { id: 'w2', month: '2026-11', category: 'savings', name: 'Fund', budget: 0, createdAt: 'a', updatedAt: 'a' },
+    ],
+    transactions: [
+      { id: 't1', type: 'expense', amount: 7000, date: '2026-11-28', month: '2026-11', walletId: 'w1', note: '', createdAt: 'a', updatedAt: 'a' },
+      { id: 't2', type: 'expense', amount: 3000, date: '2026-11-10', month: '2026-11', walletId: 'w1', note: '', createdAt: 'a', updatedAt: 'a' },
+      { id: 't3', type: 'saving', amount: 10000, date: '2026-11-30', month: '2026-11', walletId: 'w2', note: '', createdAt: 'a', updatedAt: 'a' },
+    ],
+  });
+  const s = await freshStore(adapter);
+  // Nothing changes on load; editing the amount keeps it in November
+  assert.equal(s.state.transactions.find((t) => t.id === 't1').month, '2026-11');
+  await s.updateTransaction('t1', { amount: 8000 });
+  assert.equal(s.state.transactions.find((t) => t.id === 't1').month, '2026-11');
+  assert.deepEqual(s.misfiledTransactions().map((t) => t.id).sort(), ['t1', 't3']);
+  const savingsBefore = cumulativeSavings(s.state.transactions);
+
+  const r = await s.reassignToCycle();
+  assert.deepEqual(r, { moved: 2, walletsCreated: 2 });
+  const dFood = s.state.wallets.find((w) => w.month === '2026-12' && w.name === 'Food');
+  assert.equal(dFood.budget, 0, 'new wallet gets no budget');
+  assert.equal(s.state.wallets.find((w) => w.id === 'w1').budget, 50000, 'November budget untouched');
+  assert.equal(walletStats(dFood, s.state.transactions).used, 8000);
+  assert.equal(walletStats(s.state.wallets.find((w) => w.id === 'w1'), s.state.transactions).used, 3000);
+  assert.equal(cumulativeSavings(s.state.transactions), savingsBefore, 'total savings unchanged');
+  assert.equal(s.misfiledTransactions().length, 0);
+  // persisted
+  const again = await freshStore(adapter);
+  assert.equal(again.state.transactions.find((t) => t.id === 't1').month, '2026-12');
+});
+
+test('Backups keep each transaction\'s budget month', async () => {
+  const s = await freshStore();
+  const w = await s.addWallet({ month: '2026-12', category: 'expense', name: 'Food', budget: 0 });
+  await s.addTransaction({ type: 'expense', amount: 100, date: '2026-11-30', walletId: w.id });
+  const parsed = parseBackup(JSON.parse(JSON.stringify(s.exportBackup())));
+  assert.equal(parsed.skipped, 0);
+  assert.equal(parsed.transactions[0].month, '2026-12');
+  assert.deepEqual(parsed.settings.cycle, DEFAULT_CYCLE);
 });

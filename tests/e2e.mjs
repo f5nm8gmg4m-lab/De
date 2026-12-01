@@ -21,6 +21,8 @@ const URL_ = `http://localhost:${server.address().port}/`;
 const browser = await chromium.launch(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {});
 const context = await browser.newContext({ ...devices['iPhone 14'], colorScheme: 'light', acceptDownloads: true });
 const page = await context.newPage();
+// Freeze "today" at 1 Dec 2026 so salary-cycle checks are deterministic (timers still run normally)
+await page.clock.setFixedTime(new Date('2026-12-01T10:00:00'));
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => m.type() === 'error' && !/Failed to load resource/.test(m.text()) && errors.push(m.text()));
@@ -79,8 +81,13 @@ try {
   console.log('E2E: Ledger monthly budget');
   await page.goto(URL_);
   await page.waitForSelector('.page');
-  assert.match(await text('.empty h3'), /No budget for/);
-  ok('App boots with an empty-month state');
+  assert.match(await text('.empty h3'), /No budget for December 2026/);
+  assert.equal(await text('[data-testid=budget-title]'), 'December 2026 Budget');
+  assert.equal(await text('[data-testid=budget-period]'), 'Period: November 26 – December 26, 2026');
+  assert.equal(await text('#month-label'), 'December 2026');
+  assert.match(await text('[data-testid=season]'), /Christmas/);
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.season), 'christmas');
+  ok('On 1 Dec it opens the December 2026 Budget (Nov 26 – Dec 26, payday moved off Friday) with the Christmas theme');
 
   /* ---------- Scenario A ---------- */
   await pickMonth('2026-01');
@@ -129,7 +136,7 @@ try {
   await pickMonth('2026-01');
   await addWallet('income', 'Salary', 5600);
   await addWallet('expense', 'Food', 1200);
-  await addTx({ type: 'income', amount: 5600, wallet: 'Salary', date: '2026-01-27' });
+  await addTx({ type: 'income', amount: 5600, wallet: 'Salary', date: '2026-01-20' });
   await addTx({ type: 'expense', amount: 1000, wallet: 'Food', date: '2026-01-12', note: 'January food' });
   const snapshot = async () => ({
     remaining: await kpi('remaining'),
@@ -299,6 +306,31 @@ try {
   await page.setInputFiles('#import-file', bad);
   await page.waitForSelector('.toast.error');
   ok('Invalid backup files are rejected with a message');
+
+  /* ---------- Salary cycle through the UI ---------- */
+  await goTab('dashboard');
+  await pickMonth('2026-12');
+  await addWallet('income', 'Salary', 5600);
+  await addTx({ type: 'income', amount: 5600, wallet: 'Salary', date: '2026-11-26', note: 'November payday' });
+  assert.equal(await kpi('income'), 'SAR 5,600');
+  await page.click('.fab');
+  await settle();
+  await sheet().locator('input[name=date]').fill('2026-11-25');
+  assert.match(await sheet().locator('#date-hint').innerText(), /November 2026 Budget/);
+  await sheet().locator('input[name=date]').fill('2026-12-27');
+  assert.match(await sheet().locator('#date-hint').innerText(), /January 2027 Budget \(Dec 27, 2026 – Jan 26, 2027\)/);
+  await sheet().locator('.sheet-head [data-close]').click();
+  await settle();
+  await pickMonth('2026-11');
+  assert.match(await text('.empty h3'), /No budget for November 2026/);
+  assert.equal(await kpi('income'), 'SAR 0');
+  assert.doesNotMatch(await text('.budget-head'), /Christmas/);
+  await pickMonth('2027-01');
+  assert.equal(await text('[data-testid=budget-period]'), 'Period: December 27, 2026 – January 26, 2027');
+  assert.match(await text('[data-testid=season]'), /Winter/);
+  await pickMonth('2026-12');
+  await shot('08-december-budget');
+  ok('Salary on 26 Nov counts in the December budget; 27 Dec counts in January; November stays empty');
 
   /* ---------- Offline ---------- */
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null, null, { timeout: 10000 });

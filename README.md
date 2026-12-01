@@ -35,7 +35,47 @@ transaction always updates everything.
 | Total income / Total spent | income / expense transactions of the selected month |
 | Total savings · all months | all contributions − all withdrawals, across every month. Transfers between savings wallets are excluded |
 
-**Months are independent.** Every wallet belongs to one month (`YYYY-MM`). January's "Food" and February's "Food" are
+### Budget months follow your salary
+
+A budget is **named after the month you budget for**, not the month the salary arrives. With the default setting (salary
+on the 27th), the salary that starts a cycle pays for the *following* month:
+
+| Budget | Period (no weekend shift) |
+| --- | --- |
+| December Budget | November 27 – December 26 |
+| January Budget | December 27 – January 26 |
+| February Budget | January 27 – February 26 |
+| March Budget | February 27 – March 26 |
+
+- **Weekend rule:** if the 27th is a Friday or Saturday, payday moves to the Thursday before, and that budget starts
+  that day. The previous budget ends the day before. For example, 27 Nov 2026 is a Friday, so the **December 2026
+  Budget runs November 26 – December 26, 2026**. The dashboard notes when this happens. You can switch this to "the
+  Sunday after" or "no change".
+- **Where transactions go:** every transaction counts in the budget month its date falls in. A purchase on 28 November
+  belongs to the December budget, and one on 27 December belongs to January. The transaction form shows which budget a
+  date counts toward.
+- **What's shown:** the month selector, dashboard heading ("December 2026 Budget · Period: …"), reports and the PDF
+  all use the budget month. The app opens on the budget you are currently in.
+- **Settings:** go to **Reports → Settings → Budget cycle** to change the salary day (10th–31st), the weekend rule, or
+  switch back to plain calendar months. A live preview shows your next budgets.
+- **Data saved before this change** stays exactly where it was. If some older transactions are dated on or after a
+  payday, the dashboard offers **"Tap to review"** to move them to their salary-cycle month. Each one goes to the
+  wallet with the same name in that month; a missing wallet is created with a 0 budget. Nothing moves without your
+  confirmation, and amounts, budgets and total savings don't change.
+
+### Seasonal themes
+
+The look follows the **budget month**:
+- December: 🎄 Christmas, even though its period starts in November.
+- January–February: ❄️ Winter.
+- March–May: 🌸 Spring.
+- June–August: ☀️ Summer.
+- September–November: 🍂 Autumn.
+
+Only decoration and accent colours change, never the numbers or layout. The PDF stripe follows the same season. You
+can turn it off under **Settings → Seasonal themes**.
+
+**Months are independent.** Every wallet belongs to one budget month (`YYYY-MM`). January's "Food" and February's "Food" are
 separate records, and every transaction points to a wallet in its own month. A new month starts empty. Use **Copy
 budget from <previous month>** to reuse the wallet names and budgets. Money and transactions are never copied, so past
 savings stay in their months while the all-months savings KPI still counts them.
@@ -60,6 +100,7 @@ js/app.js               UI: pages, forms (bottom sheets), filters, routing, them
 js/ui.js                Toasts, sheets, confirm dialogs, icons, share/download helper
 js/charts.js            Dependency-free charts (breakdown bars, 6-month trend with tooltip + table view)
 js/pdf.js               PDF report (jsPDF + AutoTable, loaded on demand)
+js/seasons.js           Seasonal look per budget month (December → Christmas)
 vendor/                 jsPDF 4.2.1 + jspdf-autotable 5.0.9 (MIT), bundled so PDFs work offline
 fonts/                  Fraunces + Inter (SIL OFL), bundled for offline use
 icons/                  App icons + iPhone launch screens (regenerate: npm run icons)

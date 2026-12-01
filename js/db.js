@@ -79,6 +79,13 @@ function idbAdapter(db) {
       for (const s of stores) for (const id of idsByStore[s]) tx.objectStore(s).delete(id);
       return txDone(tx);
     },
+    /** Put records into wallets + transactions in ONE atomic transaction. */
+    async putAll({ wallets = [], transactions = [] }) {
+      const tx = db.transaction(['wallets', 'transactions'], 'readwrite');
+      for (const w of wallets) tx.objectStore('wallets').put(w);
+      for (const t of transactions) tx.objectStore('transactions').put(t);
+      return txDone(tx);
+    },
     /** Replace the full content of wallets + transactions (+ optional meta) atomically. */
     async replaceAll({ wallets, transactions, meta }) {
       const stores = ['wallets', 'transactions', 'meta'];
@@ -124,6 +131,10 @@ export function memoryAdapter(initial = {}) {
     },
     async delete(idsByStore) {
       for (const [s, ids] of Object.entries(idsByStore)) for (const id of ids) data[s].delete(id);
+    },
+    async putAll({ wallets = [], transactions = [] }) {
+      for (const r of wallets) data.wallets.set(r.id, structuredClone(r));
+      for (const r of transactions) data.transactions.set(r.id, structuredClone(r));
     },
     async replaceAll({ wallets, transactions, meta }) {
       data.wallets = new Map(wallets.map((r) => [r.id, structuredClone(r)]));
